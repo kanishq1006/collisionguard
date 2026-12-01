@@ -9,6 +9,7 @@ from collisionguard.data.dataset import (
     sanitize_task_record,
     verify_temporal_validity,
 )
+from collisionguard.data.ingestion import stream_commit_records, stream_linked_task_records
 
 
 def test_clean_posix_path():
@@ -117,3 +118,62 @@ def test_build_concurrent_pairs_overlap_and_capping():
     many_tasks = [make_task(str(i), 1, 10) for i in range(15)]
     capped_pairs = build_concurrent_pairs(many_tasks, max_pairs_per_repo=5)
     assert len(capped_pairs) == 5
+
+
+def test_parameterized_duckdb_ingestion(tmp_path):
+    pr_df = pd.DataFrame([
+        {
+            "id": 1,
+            "number": 10,
+            "repo_url": "https://api.github.com/repos/org/repo",
+            "created_at": "2026-01-01T12:00:00Z",
+            "closed_at": "2026-01-01T14:00:00Z",
+            "merged_at": "2026-01-01T14:00:00Z",
+            "agent": "OpenAI_Codex",
+        },
+        {
+            "id": 2,
+            "number": 11,
+            "repo_url": "https://api.github.com/repos/org/repo",
+            "created_at": "2026-01-01T10:00:00Z",
+            "closed_at": "2026-01-01T12:00:00Z",
+            "merged_at": None,
+            "agent": "Devin",
+        },
+    ])
+    issue_df = pd.DataFrame([
+        {"id": 100, "title": "Valid issue", "body": "Fix bug", "created_at": "2026-01-01T11:00:00Z"},
+        {"id": 101, "title": "Leaked issue", "body": "Created after PR", "created_at": "2026-01-01T15:00:00Z"},
+    ])
+    rel_df = pd.DataFrame([
+        {"pr_id": 1, "issue_id": 100},
+        {"pr_id": 2, "issue_id": 101},
+    ])
+    commits_df = pd.DataFrame([
+        {"repo_url": "https://github.com/org/repo", "commit_sha": "c1", "file_path": "src/a.py", "committed_at": "2025-12-30T10:00:00Z"},
+        {"repo_url": "https://github.com/org/repo", "commit_sha": "c2", "file_path": "src/b.py", "committed_at": "2026-01-02T10:00:00Z"},
+    ])
+
+    pr_p = tmp_path / "pr.parquet"
+    iss_p = tmp_path / "issue.parquet"
+    rel_p = tmp_path / "rel.parquet"
+    com_p = tmp_path / "commits.parquet"
+    pr_df.to_parquet(pr_p)
+    issue_df.to_parquet(iss_p)
+    rel_df.to_parquet(rel_p)
+    commits_df.to_parquet(com_p)
+
+    chunks = list(stream_linked_task_records(pr_p, iss_p, rel_p))
+    assert len(chunks) == 1
+    assert len(chunks[0]) == 1
+    assert chunks[0].iloc[0]["pr_id"] == 1
+    assert chunks[0].iloc[0]["repo_url"] == "https://github.com/org/repo"
+    assert chunks[0].iloc[0]["agent_id"] == "OpenAI_Codex"
+
+    # Parameterized filter should safely handle quotes without SQL injection error
+    inj_chunks = list(stream_commit_records(com_p, repo_url="https://github.com/org/repo' OR '1'='1"))
+    assert len(inj_chunks) == 0
+
+    pre_t0_chunks = list(stream_commit_records(com_p, repo_url="https://github.com/org/repo", before_timestamp="2026-01-01T00:00:00Z"))
+    assert len(pre_t0_chunks) == 1
+    assert pre_t0_chunks[0].iloc[0]["commit_sha"] == "c1"

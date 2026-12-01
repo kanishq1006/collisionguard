@@ -35,7 +35,6 @@ class TaskRecord:
 
     task_id: str
     repo_url: str
-    head_sha: str
     issue_id: str
     issue_title: str
     issue_body: str
@@ -43,6 +42,11 @@ class TaskRecord:
     pr_created_at: pd.Timestamp
     pr_closed_at: pd.Timestamp
     modified_files: List[str] = field(default_factory=list)
+    agent_id: Optional[str] = None
+    merged_at: Optional[datetime] = None
+    closed_at: Optional[datetime] = None
+    base_sha: Optional[str] = None
+    head_sha: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -105,10 +109,14 @@ def sanitize_task_record(raw: Dict[str, Any]) -> Optional[TaskRecord]:
     raw_modified = list(raw.get("modified_files") or [])
     clean_modified = [clean_posix_path(p) for p in raw_modified if clean_posix_path(p)]
 
+    merged_raw = raw.get("merged_at")
+    closed_raw = raw.get("closed_at") or raw.get("pr_closed_at")
+    merged_at = pd.to_datetime(merged_raw, utc=True) if merged_raw else None
+    closed_at = pd.to_datetime(closed_raw, utc=True) if closed_raw else None
+
     return TaskRecord(
         task_id=str(raw.get("pr_id") or raw.get("task_id")),
         repo_url=str(raw.get("repo_url") or "").strip(),
-        head_sha=str(raw.get("head_sha") or "").strip(),
         issue_id=str(raw.get("issue_id") or "").strip(),
         issue_title=title,
         issue_body=body,
@@ -116,6 +124,11 @@ def sanitize_task_record(raw: Dict[str, Any]) -> Optional[TaskRecord]:
         pr_created_at=pd.to_datetime(pr_time, utc=True),
         pr_closed_at=pd.to_datetime(raw.get("pr_closed_at") or pr_time, utc=True),
         modified_files=clean_modified,
+        agent_id=str(raw["agent_id"]).strip() if raw.get("agent_id") else None,
+        merged_at=merged_at,
+        closed_at=closed_at,
+        base_sha=str(raw["base_sha"]).strip() if raw.get("base_sha") else None,
+        head_sha=str(raw["head_sha"]).strip() if raw.get("head_sha") else None,
     )
 
 
@@ -136,16 +149,17 @@ def build_concurrent_pairs(
     pairs: List[ConcurrentTaskPair] = []
 
     for repo_url, repo_tasks in by_repo.items():
+        repo_tasks_sorted = sorted(repo_tasks, key=lambda t: (t.pr_created_at, t.task_id))
         repo_pairs = []
-        n = len(repo_tasks)
+        n = len(repo_tasks_sorted)
         for i in range(n):
+            t_a = repo_tasks_sorted[i]
             for j in range(i + 1, n):
-                t_a = repo_tasks[i]
-                t_b = repo_tasks[j]
+                t_b = repo_tasks_sorted[j]
 
-                # Ensure canonical chronological ordering
-                if t_a.pr_created_at > t_b.pr_created_at:
-                    t_a, t_b = t_b, t_a
+                # Since repo_tasks_sorted is ordered by pr_created_at, no later task can overlap t_a
+                if t_b.pr_created_at > t_a.pr_closed_at:
+                    break
 
                 # Calculate overlap interval
                 start_overlap = max(t_a.pr_created_at, t_b.pr_created_at)
