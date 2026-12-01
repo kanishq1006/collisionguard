@@ -7,6 +7,7 @@ from collisionguard.conflict.overlap import STAGE2_FEATURE_COLUMNS
 from collisionguard.data.dataset import ConcurrentTaskPair, TaskRecord
 from collisionguard.eval.interpretability import ConflictRiskExplainer
 from collisionguard.eval.leakage import LeakageAuditor
+from collisionguard.eval.split import TemporalTrainTestSplit, create_repo_holdout_split
 from collisionguard.eval.taxonomy import (
     ConflictCategory,
     classify_pair_conflict,
@@ -147,3 +148,73 @@ def test_leakage_auditor_delta_checks():
     assert "clean_hit_at_k" in hit_report
     assert "contaminated_hit_at_k" in hit_report
     assert hit_report["contaminated_hit_at_k"] >= hit_report["clean_hit_at_k"]
+
+
+def _make_pair(idx: int, repo: str, t0_iso: str, label: int) -> ConcurrentTaskPair:
+    t0 = pd.to_datetime(t0_iso, utc=True)
+    ta = TaskRecord(
+        task_id=f"A_{idx}",
+        repo_url=repo,
+        issue_id=f"IA_{idx}",
+        issue_title=f"Issue A {idx}",
+        issue_body="Body A",
+        issue_created_at=t0 - pd.Timedelta(hours=1),
+        pr_created_at=t0,
+        pr_closed_at=t0 + pd.Timedelta(hours=2),
+        head_sha=f"shaA_{idx}",
+    )
+    tb = TaskRecord(
+        task_id=f"B_{idx}",
+        repo_url=repo,
+        issue_id=f"IB_{idx}",
+        issue_title=f"Issue B {idx}",
+        issue_body="Body B",
+        issue_created_at=t0,
+        pr_created_at=t0 + pd.Timedelta(minutes=30),
+        pr_closed_at=t0 + pd.Timedelta(hours=3),
+        head_sha=f"shaB_{idx}",
+    )
+    return ConcurrentTaskPair(
+        pair_id=f"P_{idx}",
+        repo_url=repo,
+        task_a=ta,
+        task_b=tb,
+        overlap_duration_hours=1.5,
+        label=label,
+    )
+
+
+def test_create_repo_holdout_split_zero_overlap():
+    pairs = []
+    for r in range(10):
+        repo = f"https://github.com/org/repo_{r}"
+        lbl = 1 if r < 4 else 0
+        pairs.append(_make_pair(r * 2, repo, f"2026-01-{r + 1:02d}T10:00:00Z", lbl))
+        pairs.append(_make_pair(r * 2 + 1, repo, f"2026-01-{r + 1:02d}T12:00:00Z", lbl))
+
+    train_dev, holdout = create_repo_holdout_split(pairs, holdout_frac=0.20, random_state=42)
+    train_repos = {p.repo_url for p in train_dev}
+    hold_repos = {p.repo_url for p in holdout}
+
+    assert len(train_dev) > 0 and len(holdout) > 0
+    assert len(train_repos & hold_repos) == 0
+    assert len(hold_repos) == 2
+    assert any(p.label == 1 for p in holdout) and any(p.label == 0 for p in holdout)
+
+
+def test_temporal_train_test_split_chronological_order():
+    pairs = [
+        _make_pair(0, "https://github.com/org/r1", "2026-01-05T10:00:00Z", 1),
+        _make_pair(1, "https://github.com/org/r2", "2026-01-01T10:00:00Z", 0),
+        _make_pair(2, "https://github.com/org/r3", "2026-01-03T10:00:00Z", 1),
+        _make_pair(3, "https://github.com/org/r4", "2026-01-02T10:00:00Z", 0),
+        _make_pair(4, "https://github.com/org/r5", "2026-01-04T10:00:00Z", 0),
+    ]
+    splitter = TemporalTrainTestSplit(test_frac=0.20)
+    train_pairs, test_pairs = splitter.split_data(pairs)
+
+    assert len(train_pairs) == 4
+    assert len(test_pairs) == 1
+    max_train_t0 = max(max(p.task_a.issue_created_at, p.task_b.issue_created_at) for p in train_pairs)
+    min_test_t0 = min(max(p.task_a.issue_created_at, p.task_b.issue_created_at) for p in test_pairs)
+    assert max_train_t0 <= min_test_t0

@@ -15,6 +15,8 @@ from collisionguard.eval.metrics import (
 )
 from collisionguard.eval.split import (
     RepositoryGroupKFold,
+    TemporalTrainTestSplit,
+    create_repo_holdout_split,
     generate_out_of_fold_footprints,
 )
 from collisionguard.eval.taxonomy import (
@@ -26,6 +28,8 @@ from collisionguard.eval.taxonomy import (
 
 __all__ = [
     "RepositoryGroupKFold",
+    "TemporalTrainTestSplit",
+    "create_repo_holdout_split",
     "generate_out_of_fold_footprints",
     "BaseConflictBaseline",
     "BaseRateBaseline",
