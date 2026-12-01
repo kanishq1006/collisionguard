@@ -33,12 +33,14 @@ class ConflictRiskClassifier:
         num_leaves: int = 31,
         min_child_samples: int = 5,
         random_state: int = 42,
+        use_monotone_constraints: bool = True,
     ):
         self.n_estimators = n_estimators
         self.learning_rate = learning_rate
         self.num_leaves = num_leaves
         self.min_child_samples = min_child_samples
         self.random_state = random_state
+        self.use_monotone_constraints = use_monotone_constraints
 
         self.model: Optional[lgb.LGBMClassifier] = None
 
@@ -47,7 +49,8 @@ class ConflictRiskClassifier:
         X: pd.DataFrame | np.ndarray,
         y: np.ndarray,
     ) -> "ConflictRiskClassifier":
-        """Fit binary classifier enforcing positive monotonicity on predicted overlap metrics."""
+        """Fit binary classifier, optionally enforcing positive monotonicity on overlap metrics."""
+        constraints = MONOTONE_CONSTRAINTS if self.use_monotone_constraints else None
         self.model = lgb.LGBMClassifier(
             objective="binary",
             metric="binary_logloss",
@@ -56,17 +59,18 @@ class ConflictRiskClassifier:
             num_leaves=self.num_leaves,
             min_child_samples=self.min_child_samples,
             random_state=self.random_state,
-            monotone_constraints=MONOTONE_CONSTRAINTS,
+            monotone_constraints=constraints,
             importance_type="gain",
+            verbose=-1,
         )
 
         df_features = pd.DataFrame(X, columns=STAGE2_FEATURE_COLUMNS) if isinstance(X, np.ndarray) else X
         self.model.fit(df_features, y)
 
         logger.info(
-            "Trained ConflictRiskClassifier on %d pairs with monotonic constraints %s",
+            "Trained ConflictRiskClassifier on %d pairs (monotonic=%s)",
             len(y),
-            MONOTONE_CONSTRAINTS,
+            self.use_monotone_constraints,
         )
         return self
 

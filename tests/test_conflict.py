@@ -238,3 +238,74 @@ def test_repository_groupkfold_split_no_leakage():
         val_repos = {pairs[i].repo_url for i in val_idx}
         # Invariant: Disjoint repositories between train and validation
         assert len(train_repos & val_repos) == 0
+
+
+def test_new_baselines_and_non_monotonic_toggle():
+    import pandas as pd
+    from collisionguard.data.dataset import ConcurrentTaskPair, TaskRecord
+    from collisionguard.eval.baselines import (
+        LogisticRegressionBaseline,
+        OwhadiKareshkPostExecBaseline,
+        SingleStageNoFootprintBaseline,
+    )
+
+    t0 = pd.Timestamp("2026-01-01T10:00:00Z")
+    pairs = []
+    for i in range(10):
+        lbl = 1 if i % 2 == 0 else 0
+        files_a = ["src/shared.py"] if lbl == 1 else [f"src/a_{i}.py"]
+        files_b = ["src/shared.py"] if lbl == 1 else [f"src/b_{i}.py"]
+        ta = TaskRecord(
+            task_id=f"TA_{i}",
+            repo_url=f"https://github.com/org/repo_{i}",
+            issue_id=f"IA_{i}",
+            issue_title=f"Update {files_a[0]}",
+            issue_body=f"Modify {files_a[0]} handler",
+            issue_created_at=t0,
+            pr_created_at=t0 + pd.Timedelta(hours=1),
+            pr_closed_at=t0 + pd.Timedelta(hours=3),
+            modified_files=files_a,
+            agent_id="OpenAI_Codex",
+        )
+        tb = TaskRecord(
+            task_id=f"TB_{i}",
+            repo_url=f"https://github.com/org/repo_{i}",
+            issue_id=f"IB_{i}",
+            issue_title=f"Fix {files_b[0]}",
+            issue_body=f"Patch {files_b[0]} bug",
+            issue_created_at=t0,
+            pr_created_at=t0 + pd.Timedelta(hours=1),
+            pr_closed_at=t0 + pd.Timedelta(hours=3),
+            modified_files=files_b,
+            agent_id="Devin" if lbl == 1 else "OpenAI_Codex",
+        )
+        pairs.append(
+            ConcurrentTaskPair(
+                pair_id=f"P_{i}",
+                repo_url=f"https://github.com/org/repo_{i}",
+                task_a=ta,
+                task_b=tb,
+                overlap_duration_hours=2.0,
+                label=lbl,
+            )
+        )
+
+    y = np.array([p.label for p in pairs])
+    for clf in (
+        LogisticRegressionBaseline(),
+        SingleStageNoFootprintBaseline(n_estimators=15),
+        OwhadiKareshkPostExecBaseline(n_estimators=15),
+    ):
+        clf.fit(pairs, y)
+        probs = clf.predict_proba(pairs)
+        assert len(probs) == len(pairs)
+        assert np.all(np.isfinite(probs))
+        assert np.all((probs >= 0.0) & (probs <= 1.0))
+
+    # Non-monotonic Stage 2 classifier toggle
+    X = np.random.default_rng(42).uniform(0, 1, size=(20, len(STAGE2_FEATURE_COLUMNS)))
+    y2 = np.array([1 if i < 10 else 0 for i in range(20)])
+    unconstrained = ConflictRiskClassifier(n_estimators=15, min_child_samples=2, use_monotone_constraints=False).fit(X, y2)
+    upreds = unconstrained.predict_proba(X)
+    assert len(upreds) == 20
+    assert np.all((upreds >= 0.0) & (upreds <= 1.0))

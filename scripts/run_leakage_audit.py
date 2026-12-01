@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """CollisionGuard Feature Leakage Audit CLI Runner.
 
-Quantifies artificial performance inflation when post-execution text (pull request
-diff summaries, commit messages, modified paths) is injected into pre-execution queries,
-demonstrating strict temporal and information leakage isolation in the production pipeline.
+Executes honest pre-t0 OOF Stage 1 + Stage 2 inference versus post-execution
+artifact contamination on real Parquet splits (or synthetic fallback), saving
+the formal Delta Hit@K / PR-AUC / ROC-AUC audit table to outputs/leakage_audit.json.
 """
 
 import argparse
@@ -12,7 +12,6 @@ import logging
 from pathlib import Path
 import sys
 
-# Ensure repository root and scripts directory are on sys.path
 SCRIPT_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SCRIPT_DIR.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -20,7 +19,7 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from collisionguard.data.dataset import ConcurrentTaskPair, TaskRecord, build_concurrent_pairs
+from collisionguard.data.dataset import ConcurrentTaskPair, build_concurrent_pairs, load_pairs_from_parquet
 from collisionguard.eval.leakage import LeakageAuditor
 from run_pipeline import generate_synthetic_benchmark_tasks
 
@@ -28,73 +27,78 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger(__name__)
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description="CollisionGuard Feature Leakage Audit Runner")
-    parser.add_argument("--output-dir", type=str, default="results", help="Directory to save leakage audit results")
+    parser.add_argument("--input", type=str, default="data/splits/train_dev.parquet", help="Input Parquet pairs file")
+    parser.add_argument("--snapshots-dir", type=str, default="data/interim/repo_snapshots", help="Pre-t0 repo snapshots directory")
+    parser.add_argument("--output-dir", type=str, default="outputs", help="Directory to save leakage_audit.json")
     parser.add_argument("--seed", type=int, default=42, help="Random state seed")
     parser.add_argument("--top-k", type=int, default=50, help="Candidate retrieval top-k cutoff")
+    parser.add_argument("--synthetic", action="store_true", help="Run on synthetic fallback benchmark")
     args = parser.parse_args()
 
-    output_path = Path(args.output_dir)
-    output_path.mkdir(parents=True, exist_ok=True)
+    out_dir = Path(args.output_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
 
-    logger.info("Initializing CollisionGuard Leakage Audit (seed=%d, top_k=%d)...", args.seed, args.top_k)
-
-    tasks, repo_file_trees = generate_synthetic_benchmark_tasks()
-    raw_pairs = build_concurrent_pairs(tasks, max_pairs_per_repo=40)
-
-    # Label pairs with ground truth modified file intersections
-    pairs = [
-        ConcurrentTaskPair(
-            pair_id=p.pair_id,
-            repo_url=p.repo_url,
-            task_a=p.task_a,
-            task_b=p.task_b,
-            overlap_duration_hours=p.overlap_duration_hours,
-            base_commit=p.base_commit,
-            label=1 if bool(set(p.task_a.modified_files) & set(p.task_b.modified_files)) else 0,
-            conflict_files=list(set(p.task_a.modified_files) & set(p.task_b.modified_files)),
-        )
-        for p in raw_pairs
-    ]
+    if not args.synthetic and Path(args.input).exists():
+        pairs, repo_file_trees, snap_map, _ = load_pairs_from_parquet(args.input, snapshots_dir=args.snapshots_dir)
+        tasks = list({t.task_id: t for p in pairs for t in (p.task_a, p.task_b)}.values())
+        source_name = args.input
+    else:
+        tasks, repo_file_trees = generate_synthetic_benchmark_tasks()
+        raw_pairs = build_concurrent_pairs(tasks, max_pairs_per_repo=20)
+        pairs = [
+            ConcurrentTaskPair(
+                pair_id=p.pair_id,
+                repo_url=p.repo_url,
+                task_a=p.task_a,
+                task_b=p.task_b,
+                overlap_duration_hours=p.overlap_duration_hours,
+                label=1 if bool(set(p.task_a.modified_files) & set(p.task_b.modified_files)) else 0,
+                conflict_files=list(set(p.task_a.modified_files) & set(p.task_b.modified_files)),
+            )
+            for p in raw_pairs
+        ]
+        snap_map = {}
+        source_name = "synthetic"
 
     auditor = LeakageAuditor(random_state=args.seed)
-
-    # 1. Retrieval leakage audit
     retrieval_report = auditor.audit_retrieval_hit_rate(tasks, repo_file_trees, top_k=args.top_k)
+    pipeline_report = auditor.audit_pipeline_leakage(
+        pairs,
+        repo_file_trees,
+        snapshots_dir=args.snapshots_dir,
+        task_snapshot_map=snap_map,
+    )
 
-    # 2. Pipeline conflict prediction leakage audit
-    pipeline_report = auditor.audit_pipeline_leakage(pairs, repo_file_trees)
-
-    combined_results = {
+    combined = {
+        "source": source_name,
+        "n_tasks": len(tasks),
+        "n_pairs": len(pairs),
+        "top_k": args.top_k,
         "retrieval_hit_rate": retrieval_report,
         "conflict_prediction": pipeline_report,
     }
 
-    # Print summary table
     print("\n" + "=" * 76)
     print("COLLISIONGUARD FEATURE LEAKAGE AUDIT REPORT")
     print("=" * 76)
     print(f"Stage 1 Clean Hit@{args.top_k}:        {retrieval_report['clean_hit_at_k']:.4f}")
     print(f"Stage 1 Contaminated Hit@{args.top_k}: {retrieval_report['contaminated_hit_at_k']:.4f}")
-    print(f"Stage 1 Hit@{args.top_k} Delta:        {retrieval_report['hit_at_k_delta']:+.4f} (Artificial Inflation)")
+    print(f"Stage 1 Delta Hit@{args.top_k}:        {retrieval_report['hit_at_k_delta']:+.4f}")
     print("-" * 76)
-    print(f"Stage 2 Clean PR-AUC:          {pipeline_report['clean_pr_auc']:.4f}")
+    print(f"Stage 2 OOF Clean PR-AUC:      {pipeline_report['clean_pr_auc']:.4f}")
     print(f"Stage 2 Contaminated PR-AUC:   {pipeline_report['contaminated_pr_auc']:.4f}")
-    print(f"Stage 2 PR-AUC Delta:          {pipeline_report['pr_auc_inflation_delta']:+.4f} (Post-hoc Inflation)")
-    print(f"Stage 2 Clean ROC-AUC:         {pipeline_report['clean_roc_auc']:.4f}")
+    print(f"Stage 2 Delta PR-AUC:          {pipeline_report['pr_auc_inflation_delta']:+.4f}")
+    print(f"Stage 2 OOF Clean ROC-AUC:     {pipeline_report['clean_roc_auc']:.4f}")
     print(f"Stage 2 Contaminated ROC-AUC:  {pipeline_report['contaminated_roc_auc']:.4f}")
-    print(f"Stage 2 ROC-AUC Delta:         {pipeline_report['roc_auc_inflation_delta']:+.4f}")
-    print("=" * 76)
-
-    status_str = "PASS (Pre-execution isolation verified)" if pipeline_report["zero_leakage_verified"] else "FAIL"
-    print(f"Zero Information Leakage Invariant: [{status_str}]")
+    print(f"Stage 2 Delta ROC-AUC:         {pipeline_report['roc_auc_inflation_delta']:+.4f}")
     print("=" * 76 + "\n")
 
-    out_file = output_path / "leakage_audit_report.json"
+    out_file = out_dir / "leakage_audit.json"
     with open(out_file, "w", encoding="utf-8") as f:
-        json.dump(combined_results, f, indent=2)
-    logger.info("Saved leakage audit report to %s", out_file)
+        json.dump(combined, f, indent=2)
+    logger.info("Saved leakage audit table to %s", out_file)
 
 
 if __name__ == "__main__":

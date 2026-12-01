@@ -1,4 +1,6 @@
+import json
 import logging
+from pathlib import Path
 from typing import Any, Dict, Generator, List, Optional, Set, Tuple, TypeVar
 
 import numpy as np
@@ -6,8 +8,13 @@ import pandas as pd
 from sklearn.model_selection import GroupKFold
 
 from collisionguard.data.dataset import ConcurrentTaskPair, TaskRecord
-from collisionguard.localization.ranker import FootprintRanker, extract_candidate_features
-from collisionguard.localization.retrieval import HybridRetriever
+from collisionguard.localization.cochange import CochangePatternMiner
+from collisionguard.localization.ranker import (
+    FootprintRanker,
+    compute_pre_t0_file_history_stats,
+    extract_candidate_features,
+)
+from collisionguard.localization.retrieval import HybridRetriever, load_sentence_transformer
 
 logger = logging.getLogger(__name__)
 
@@ -266,24 +273,231 @@ class RepositoryGroupKFold:
             yield train_idx, val_idx
 
 
+def load_repo_snapshots_index(snapshots_dir: Optional[str | Path]) -> Dict[str, Dict[str, Any]]:
+    """Load pre-t0 repository snapshots indexed by repo_url and file path."""
+    index: Dict[str, Dict[str, Any]] = {}
+    if not snapshots_dir:
+        return index
+    sdir = Path(snapshots_dir)
+    if not sdir.exists():
+        return index
+    for p in sorted(sdir.glob("*.json")):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            index[str(p)] = data
+            repo_url = str(data.get("repo_url") or "")
+            if repo_url and repo_url not in index:
+                index[repo_url] = data
+        except Exception as exc:
+            logger.warning("Failed loading snapshot %s: %s", p, exc)
+    return index
+
+
+def _build_task_stage1_context(
+    task: TaskRecord,
+    repo_file_trees: Dict[str, List[str]],
+    retriever_cache: Dict[str, HybridRetriever],
+    snapshot_index: Dict[str, Dict[str, Any]],
+    encoder: Any,
+    task_snapshot_map: Optional[Dict[str, str]] = None,
+    miner_cache: Optional[Dict[str, CochangePatternMiner]] = None,
+) -> Tuple[Optional[HybridRetriever], Optional[CochangePatternMiner], Dict[str, Dict[str, Any]], float]:
+    """Resolve cached HybridRetriever, pre-t0 CochangePatternMiner, and churn stats for a task."""
+    snap_key = (task_snapshot_map or {}).get(task.task_id) or task.repo_url
+    snap = snapshot_index.get(snap_key) or snapshot_index.get(task.repo_url)
+
+    cache_key = f"{task.repo_url}::{snap.get('snapshot_ref', 'default') if snap else 'default'}"
+    if cache_key not in retriever_cache:
+        tree = (snap.get("file_tree") if snap and snap.get("file_tree") else None) or repo_file_trees.get(task.repo_url, [])
+        retriever_cache[cache_key] = HybridRetriever(tree, encoder=encoder) if tree else None  # type: ignore[assignment]
+    retriever = retriever_cache[cache_key]
+
+    cochange_miner: Optional[CochangePatternMiner] = None
+    history_stats: Dict[str, Dict[str, Any]] = {}
+    repo_churn_14d = 0.0
+
+    if snap and snap.get("commits"):
+        t_ref = pd.to_datetime(task.issue_created_at, utc=True)
+        pre_commits = [
+            c for c in snap["commits"]
+            if c.get("committed_at") and pd.to_datetime(c["committed_at"], utc=True) < t_ref
+        ]
+        history_stats, repo_churn_14d = compute_pre_t0_file_history_stats(pre_commits, t_ref)
+
+        m_key = f"{cache_key}::{len(pre_commits)}"
+        if miner_cache is not None and m_key in miner_cache:
+            cochange_miner = miner_cache[m_key]
+        elif pre_commits:
+            commit_rows = [
+                {"commit_sha": c.get("commit_sha", ""), "file_path": fp}
+                for c in pre_commits
+                for fp in (c.get("files") or [])
+            ]
+            miner = CochangePatternMiner()
+            txs = miner.build_transactions(commit_rows)
+            if txs:
+                miner.fit(txs)
+            cochange_miner = miner
+            if miner_cache is not None:
+                miner_cache[m_key] = miner
+
+    return retriever, cochange_miner, history_stats, repo_churn_14d
+
+
+def _build_stage1_rows(
+    tasks: List[TaskRecord],
+    repo_file_trees: Dict[str, List[str]],
+    retriever_cache: Dict[str, HybridRetriever],
+    snapshot_index: Dict[str, Dict[str, Any]],
+    encoder: Any,
+    retrieval_mode: str = "hybrid",
+    task_snapshot_map: Optional[Dict[str, str]] = None,
+    miner_cache: Optional[Dict[str, CochangePatternMiner]] = None,
+) -> Tuple[List[List[float]], List[int], List[int], Dict[str, List[str]], Dict[str, List[Tuple[int, int]]], Dict[str, float]]:
+    """Extract Stage 1 feature rows across tasks with cached retrievers and pre-t0 context."""
+    feature_rows: List[List[float]] = []
+    targets: List[int] = []
+    groups: List[int] = []
+    cand_paths_by_task: Dict[str, List[str]] = {}
+    row_slices_by_task: Dict[str, List[Tuple[int, int]]] = {}
+    repo_churn_by_task: Dict[str, float] = {}
+
+    for task in tasks:
+        retriever, cochange_miner, history_stats, churn_14d = _build_task_stage1_context(
+            task=task,
+            repo_file_trees=repo_file_trees,
+            retriever_cache=retriever_cache,
+            snapshot_index=snapshot_index,
+            encoder=encoder,
+            task_snapshot_map=task_snapshot_map,
+            miner_cache=miner_cache,
+        )
+        repo_churn_by_task[task.task_id] = churn_14d
+        if retriever is None or not retriever.file_paths:
+            cand_paths_by_task[task.task_id] = []
+            continue
+
+        retrieval_res = retriever.retrieve(task.issue_title, task.issue_body, retrieval_mode=retrieval_mode)
+        cands = retrieval_res.candidate_files
+        cand_paths_by_task[task.task_id] = cands
+        if not cands:
+            continue
+
+        modified_set = set(task.modified_files)
+        start_idx = len(feature_rows)
+        for cand_path in cands:
+            feat = extract_candidate_features(
+                candidate_path=cand_path,
+                issue_title=task.issue_title,
+                issue_body=task.issue_body,
+                retrieval_result=retrieval_res,
+                cochange_miner=cochange_miner,
+                file_history_stats=history_stats,
+                task_created_at=task.issue_created_at,
+            )
+            feature_rows.append(list(feat.features.values()))
+            targets.append(1 if cand_path in modified_set else 0)
+        end_idx = len(feature_rows)
+        groups.append(len(cands))
+        row_slices_by_task.setdefault(task.task_id, []).append((start_idx, end_idx))
+
+    return feature_rows, targets, groups, cand_paths_by_task, row_slices_by_task, repo_churn_by_task
+
+
+def fit_stage1_and_predict_footprints(
+    train_tasks: List[TaskRecord],
+    target_tasks: List[TaskRecord],
+    repo_file_trees: Dict[str, List[str]],
+    snapshots_dir: Optional[str | Path] = None,
+    task_snapshot_map: Optional[Dict[str, str]] = None,
+    encoder: Optional[Any] = None,
+    retrieval_mode: str = "hybrid",
+    random_state: int = 42,
+) -> Tuple[Dict[str, Dict[str, float]], Dict[str, List[str]], Dict[str, float]]:
+    """Train Stage 1 FootprintRanker on `train_tasks` and predict footprints for `target_tasks`."""
+    enc = encoder or load_sentence_transformer("all-MiniLM-L6-v2")
+    snap_index = load_repo_snapshots_index(snapshots_dir)
+    retriever_cache: Dict[str, HybridRetriever] = {}
+    miner_cache: Dict[str, CochangePatternMiner] = {}
+
+    tr_X, tr_y, tr_groups, _, _, _ = _build_stage1_rows(
+        tasks=train_tasks,
+        repo_file_trees=repo_file_trees,
+        retriever_cache=retriever_cache,
+        snapshot_index=snap_index,
+        encoder=enc,
+        retrieval_mode=retrieval_mode,
+        task_snapshot_map=task_snapshot_map,
+        miner_cache=miner_cache,
+    )
+
+    ranker: Optional[FootprintRanker] = None
+    if tr_X and tr_groups:
+        ranker = FootprintRanker(n_estimators=50, random_state=random_state)
+        ranker.fit(np.array(tr_X), np.array(tr_y), tr_groups)
+
+    te_X, _, _, cand_paths_by_task, slices_by_task, churn_by_task = _build_stage1_rows(
+        tasks=target_tasks,
+        repo_file_trees=repo_file_trees,
+        retriever_cache=retriever_cache,
+        snapshot_index=snap_index,
+        encoder=enc,
+        retrieval_mode=retrieval_mode,
+        task_snapshot_map=task_snapshot_map,
+        miner_cache=miner_cache,
+    )
+
+    footprints: Dict[str, Dict[str, float]] = {}
+    ranked_lists: Dict[str, List[str]] = {}
+    if ranker is not None and te_X:
+        all_probs = ranker.predict_probabilities(np.array(te_X))
+        for task in target_tasks:
+            cands = cand_paths_by_task.get(task.task_id, [])
+            sl_list = slices_by_task.get(task.task_id, [])
+            if not cands or not sl_list:
+                footprints[task.task_id] = {}
+                ranked_lists[task.task_id] = []
+                continue
+            s_i, e_i = sl_list[0]
+            probs = all_probs[s_i:e_i]
+            footprints[task.task_id] = {cands[i]: float(probs[i]) for i in range(len(cands))}
+            order = np.argsort(probs)[::-1]
+            ranked_lists[task.task_id] = [cands[int(i)] for i in order]
+    else:
+        for task in target_tasks:
+            cands = cand_paths_by_task.get(task.task_id, [])
+            footprints[task.task_id] = {c: 0.5 for c in cands}
+            ranked_lists[task.task_id] = list(cands)
+
+    return footprints, ranked_lists, churn_by_task
+
+
 def generate_out_of_fold_footprints(
     tasks: List[TaskRecord],
     repo_file_trees: Dict[str, List[str]],
     n_splits: int = 5,
     random_state: int = 42,
-) -> Dict[str, Dict[str, float]]:
+    snapshots_dir: Optional[str | Path] = None,
+    task_snapshot_map: Optional[Dict[str, str]] = None,
+    encoder: Optional[Any] = None,
+    retrieval_mode: str = "hybrid",
+    return_details: bool = False,
+) -> Any:
     """Produce out-of-fold Stage 1 candidate probability distributions P(f in Footprint_task).
 
-    Stage 2 must ingest candidate probabilities generated on held-out repositories
-    to prevent optimistic footprint overfitting.
+    Caches HybridRetriever per repository/snapshot and injects pre-t0 CochangePatternMiner
+    and 30d/90d/all-time commit churn history when snapshots are available.
     """
+    unique_tasks_by_id: Dict[str, TaskRecord] = {t.task_id: t for t in tasks}
+    dedup_tasks = list(unique_tasks_by_id.values())
+
     by_repo: Dict[str, List[TaskRecord]] = {}
-    for t in tasks:
+    for t in dedup_tasks:
         by_repo.setdefault(t.repo_url, []).append(t)
 
     unique_repos = np.array(sorted(list(by_repo.keys())))
     if len(unique_repos) < n_splits:
-        # Fall back to self-predictions if repository count is smaller than folds
         n_splits = max(2, len(unique_repos))
 
     rng = np.random.default_rng(random_state)
@@ -291,8 +505,15 @@ def generate_out_of_fold_footprints(
 
     splits = np.array_split(unique_repos, n_splits)
     oof_predictions: Dict[str, Dict[str, float]] = {}
+    oof_ranked_lists: Dict[str, List[str]] = {}
+    oof_churn_14d: Dict[str, float] = {}
 
-    for fold_idx, val_repos in enumerate(splits):
+    enc = encoder or load_sentence_transformer("all-MiniLM-L6-v2")
+    snap_index = load_repo_snapshots_index(snapshots_dir)
+    retriever_cache: Dict[str, HybridRetriever] = {}
+    miner_cache: Dict[str, CochangePatternMiner] = {}
+
+    for val_repos in splits:
         val_repo_set = set(val_repos)
         train_tasks = [t for r, r_tasks in by_repo.items() if r not in val_repo_set for t in r_tasks]
         val_tasks = [t for r, r_tasks in by_repo.items() if r in val_repo_set for t in r_tasks]
@@ -300,69 +521,54 @@ def generate_out_of_fold_footprints(
         if not train_tasks or not val_tasks:
             continue
 
-        # Build Stage 1 training matrix for train_tasks
-        train_feature_rows: List[List[float]] = []
-        train_targets: List[int] = []
-        train_groups: List[int] = []
+        tr_X, tr_y, tr_groups, _, _, _ = _build_stage1_rows(
+            tasks=train_tasks,
+            repo_file_trees=repo_file_trees,
+            retriever_cache=retriever_cache,
+            snapshot_index=snap_index,
+            encoder=enc,
+            retrieval_mode=retrieval_mode,
+            task_snapshot_map=task_snapshot_map,
+            miner_cache=miner_cache,
+        )
 
-        for task in train_tasks:
-            repo_files = repo_file_trees.get(task.repo_url, [])
-            if not repo_files:
-                continue
-            retriever = HybridRetriever(repo_files)
-            retrieval_res = retriever.retrieve(task.issue_title, task.issue_body)
-
-            modified_set = set(task.modified_files)
-            task_cand_count = len(retrieval_res.candidate_files)
-            if task_cand_count == 0:
-                continue
-
-            for cand_path in retrieval_res.candidate_files:
-                feat = extract_candidate_features(
-                    candidate_path=cand_path,
-                    issue_title=task.issue_title,
-                    issue_body=task.issue_body,
-                    retrieval_result=retrieval_res,
-                )
-                train_feature_rows.append(list(feat.features.values()))
-                train_targets.append(1 if cand_path in modified_set else 0)
-
-            train_groups.append(task_cand_count)
-
-        if not train_feature_rows:
+        if not tr_X or not tr_groups:
             continue
 
         ranker = FootprintRanker(n_estimators=50, random_state=random_state)
-        ranker.fit(np.array(train_feature_rows), np.array(train_targets), train_groups)
+        ranker.fit(np.array(tr_X), np.array(tr_y), tr_groups)
 
-        # Generate out-of-fold predictions for val_tasks
-        for task in val_tasks:
-            repo_files = repo_file_trees.get(task.repo_url, [])
-            if not repo_files:
+        va_X, _, _, cand_paths_by_task, slices_by_task, churn_by_task = _build_stage1_rows(
+            tasks=val_tasks,
+            repo_file_trees=repo_file_trees,
+            retriever_cache=retriever_cache,
+            snapshot_index=snap_index,
+            encoder=enc,
+            retrieval_mode=retrieval_mode,
+            task_snapshot_map=task_snapshot_map,
+            miner_cache=miner_cache,
+        )
+        oof_churn_14d.update(churn_by_task)
+
+        if va_X:
+            all_probs = ranker.predict_probabilities(np.array(va_X))
+            for task in val_tasks:
+                cands = cand_paths_by_task.get(task.task_id, [])
+                sl_list = slices_by_task.get(task.task_id, [])
+                if cands and sl_list:
+                    s_i, e_i = sl_list[0]
+                    probs = all_probs[s_i:e_i]
+                    oof_predictions[task.task_id] = {cands[i]: float(probs[i]) for i in range(len(cands))}
+                    order = np.argsort(probs)[::-1]
+                    oof_ranked_lists[task.task_id] = [cands[int(i)] for i in order]
+                else:
+                    oof_predictions[task.task_id] = {}
+                    oof_ranked_lists[task.task_id] = []
+        else:
+            for task in val_tasks:
                 oof_predictions[task.task_id] = {}
-                continue
-            retriever = HybridRetriever(repo_files)
-            retrieval_res = retriever.retrieve(task.issue_title, task.issue_body)
+                oof_ranked_lists[task.task_id] = []
 
-            val_feature_rows: List[List[float]] = []
-            cand_paths: List[str] = []
-
-            for cand_path in retrieval_res.candidate_files:
-                feat = extract_candidate_features(
-                    candidate_path=cand_path,
-                    issue_title=task.issue_title,
-                    issue_body=task.issue_body,
-                    retrieval_result=retrieval_res,
-                )
-                val_feature_rows.append(list(feat.features.values()))
-                cand_paths.append(cand_path)
-
-            if val_feature_rows:
-                probs = ranker.predict_probabilities(np.array(val_feature_rows))
-                oof_predictions[task.task_id] = {
-                    cand_paths[i]: float(probs[i]) for i in range(len(cand_paths))
-                }
-            else:
-                oof_predictions[task.task_id] = {}
-
+    if return_details:
+        return oof_predictions, oof_ranked_lists, oof_churn_14d
     return oof_predictions

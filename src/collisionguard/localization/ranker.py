@@ -9,29 +9,11 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
+from collisionguard.conflict.overlap import is_manifest_file as overlap_is_manifest_file
 from collisionguard.localization.cochange import CochangePatternMiner, normalize_posix_path
 from collisionguard.localization.retrieval import CandidateRetrievalResult, tokenize_path_and_text
 
 logger = logging.getLogger(__name__)
-
-MANIFEST_FILENAMES: Set[str] = {
-    "package.json",
-    "package-lock.json",
-    "pom.xml",
-    "cargo.toml",
-    "cargo.lock",
-    "requirements.txt",
-    "pyproject.toml",
-    "setup.py",
-    "setup.cfg",
-    "go.mod",
-    "go.sum",
-    "build.gradle",
-    "gemfile",
-    "cmakelists.txt",
-    "dockerfile",
-    "makefile",
-}
 
 FEATURE_COLUMNS: List[str] = [
     "bm25_score",
@@ -41,6 +23,8 @@ FEATURE_COLUMNS: List[str] = [
     "is_manifest",
     "is_test",
     "commit_frequency",
+    "commit_churn_30d",
+    "commit_churn_90d",
     "edit_recency_days",
     "edit_recency_decay",
     "fpgrowth_max_conf",
@@ -50,6 +34,52 @@ FEATURE_COLUMNS: List[str] = [
     "token_overlap_count",
     "lexical_rank",
 ]
+
+
+def compute_pre_t0_file_history_stats(
+    commits: List[Dict[str, Any]],
+    t0: datetime | pd.Timestamp,
+) -> Tuple[Dict[str, Dict[str, Any]], float]:
+    """Compute strictly pre-t0 file churn windows (30d, 90d, all-time) and repo 14d churn."""
+    t_ref = pd.to_datetime(t0, utc=True)
+    stats: Dict[str, Dict[str, Any]] = {}
+    repo_churn_14d = 0.0
+
+    for c in commits:
+        raw_ts = c.get("committed_at")
+        if not raw_ts:
+            continue
+        ts = pd.to_datetime(raw_ts, utc=True)
+        if ts >= t_ref:
+            continue
+
+        delta_days = max(0.0, (t_ref - ts).total_seconds() / 86400.0)
+        if delta_days <= 14.0:
+            repo_churn_14d += 1.0
+
+        files = c.get("files") or []
+        for raw_f in files:
+            path = normalize_posix_path(raw_f)
+            if not path:
+                continue
+            entry = stats.setdefault(
+                path,
+                {
+                    "commit_count": 0.0,
+                    "churn_30d": 0.0,
+                    "churn_90d": 0.0,
+                    "last_committed_at": None,
+                },
+            )
+            entry["commit_count"] += 1.0
+            if delta_days <= 30.0:
+                entry["churn_30d"] += 1.0
+            if delta_days <= 90.0:
+                entry["churn_90d"] += 1.0
+            if entry["last_committed_at"] is None or ts > entry["last_committed_at"]:
+                entry["last_committed_at"] = ts
+
+    return stats, repo_churn_14d
 
 
 @dataclass
@@ -83,13 +113,26 @@ def extract_candidate_features(
     # 2. Syntactic / Path features
     exact_mention = 1.0 if (norm_path.lower() in full_text or (len(file_name) > 3 and file_name in full_text)) else 0.0
     file_depth = float(len(path_obj.parts) - 1)
-    is_manifest = 1.0 if file_name in MANIFEST_FILENAMES else 0.0
+    is_manifest = 1.0 if overlap_is_manifest_file(norm_path) else 0.0
     is_test = 1.0 if any(k in norm_path.lower() for k in ("test", "spec", "__tests__")) else 0.0
 
-    # 3. Historical activity features
+    # 3. Historical activity features (all-time, 30d, 90d pre-t0 churn windows)
     stats = (file_history_stats or {}).get(norm_path, {})
-    commit_freq = float(stats.get("commit_count", 0))
+    commit_freq = float(stats.get("commit_count", 0.0))
+    churn_30d = float(stats.get("churn_30d", 0.0))
+    churn_90d = float(stats.get("churn_90d", 0.0))
     last_edit_time = stats.get("last_committed_at")
+
+    if stats.get("commit_timestamps") and task_created_at and churn_30d == 0.0 and churn_90d == 0.0:
+        t_task = pd.to_datetime(task_created_at, utc=True)
+        for raw_ts in stats["commit_timestamps"]:
+            t_c = pd.to_datetime(raw_ts, utc=True)
+            if t_c < t_task:
+                d_days = (t_task - t_c).total_seconds() / 86400.0
+                if d_days <= 30.0:
+                    churn_30d += 1.0
+                if d_days <= 90.0:
+                    churn_90d += 1.0
 
     recency_days = 365.0
     recency_decay = 0.0
@@ -140,6 +183,8 @@ def extract_candidate_features(
         "is_manifest": is_manifest,
         "is_test": is_test,
         "commit_frequency": commit_freq,
+        "commit_churn_30d": churn_30d,
+        "commit_churn_90d": churn_90d,
         "edit_recency_days": recency_days,
         "edit_recency_decay": recency_decay,
         "fpgrowth_max_conf": fpgrowth_conf,

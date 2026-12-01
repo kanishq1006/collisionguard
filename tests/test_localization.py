@@ -104,7 +104,7 @@ def test_extract_candidate_features():
         retrieval_result=retrieval_res,
     )
 
-    assert len(feat.features) == 15
+    assert len(feat.features) == 17
     assert len(feat.features) == len(FEATURE_COLUMNS)
     assert feat.features["is_manifest"] == 1.0
     assert feat.features["exact_path_mention"] == 1.0
@@ -140,4 +140,38 @@ def test_footprint_ranker_fit_and_predict():
     probs = ranker.predict_probabilities(X)
     assert len(probs) == n_samples
     assert np.all((probs >= 0.0) & (probs <= 1.0))
+
+
+def test_retrieval_preserves_rank_order_not_alphabetical():
+    files = ["aaa_unrelated_alpha.py", "mmm_unrelated_beta.py", "zzz_target_auth_handler.py"]
+    retriever = HybridRetriever(files)
+    res = retriever.retrieve(
+        "Fix zzz_target_auth_handler.py crash",
+        "Error inside zzz_target_auth_handler token validation",
+    )
+    assert res.candidate_files[0] == "zzz_target_auth_handler.py"
+
+
+def test_pre_t0_churn_windows_30d_90d():
+    from collisionguard.localization.ranker import compute_pre_t0_file_history_stats, extract_candidate_features
+    from collisionguard.localization.retrieval import CandidateRetrievalResult
+
+    t0 = pd.Timestamp("2026-04-01T00:00:00Z")
+    commits = [
+        {"commit_sha": "c1", "committed_at": "2026-03-20T00:00:00Z", "files": ["src/a.py"]},  # 12d ago (30d, 90d, 14d repo)
+        {"commit_sha": "c2", "committed_at": "2026-02-10T00:00:00Z", "files": ["src/a.py"]},  # 50d ago (90d only)
+        {"commit_sha": "c3", "committed_at": "2025-10-01T00:00:00Z", "files": ["src/a.py"]},  # 182d ago (all-time only)
+        {"commit_sha": "c4", "committed_at": "2026-04-05T00:00:00Z", "files": ["src/a.py"]},  # post-t0: must be excluded
+    ]
+    stats, repo_14d = compute_pre_t0_file_history_stats(commits, t0)
+    assert repo_14d == 1.0
+    assert stats["src/a.py"]["commit_count"] == 3.0
+    assert stats["src/a.py"]["churn_30d"] == 1.0
+    assert stats["src/a.py"]["churn_90d"] == 2.0
+
+    rres = CandidateRetrievalResult(candidate_files=["src/a.py"], bm25_scores={"src/a.py": 2.0}, dense_similarities={"src/a.py": 0.5})
+    feat = extract_candidate_features("src/a.py", "Update a.py", "Refactor", rres, file_history_stats=stats, task_created_at=t0)
+    assert feat.features["commit_churn_30d"] == 1.0
+    assert feat.features["commit_churn_90d"] == 2.0
+    assert feat.features["commit_frequency"] == 3.0
 

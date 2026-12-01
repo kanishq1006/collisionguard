@@ -1,13 +1,24 @@
 from dataclasses import dataclass, field
 import logging
+import os
 import re
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, Optional, Set, Tuple
 
 import numpy as np
 from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
+
+
+def load_sentence_transformer(model_name: str = "all-MiniLM-L6-v2") -> SentenceTransformer:
+    """Load SentenceTransformer preferring local cache first so offline runs never hang."""
+    try:
+        return SentenceTransformer(model_name, local_files_only=True)
+    except Exception:
+        if os.environ.get("HF_HUB_OFFLINE") == "1":
+            raise
+        return SentenceTransformer(model_name)
 
 
 def tokenize_path_and_text(text: str) -> List[str]:
@@ -57,7 +68,7 @@ class HybridRetriever:
             self.bm25 = BM25Okapi(self.corpus_tokens)
 
         # 2. Dense semantic indexing
-        self.encoder = encoder or SentenceTransformer(model_name)
+        self.encoder = encoder or load_sentence_transformer(model_name)
         if self.file_paths:
             docs_to_embed = [
                 f"{p} {self.file_summaries.get(p, '')}".strip()
@@ -79,10 +90,15 @@ class HybridRetriever:
         top_k_lexical: int = 50,
         top_k_semantic: int = 50,
         max_candidates: int = 80,
+        retrieval_mode: str = "hybrid",
     ) -> CandidateRetrievalResult:
-        """Query BM25 and dense bi-encoder, returning the union of top-k candidates capped at max_candidates."""
+        """Query BM25 and/or dense bi-encoder, returning RRF-ordered candidates capped at max_candidates."""
         if not self.file_paths:
             return CandidateRetrievalResult(candidate_files=[])
+
+        mode = retrieval_mode.strip().lower()
+        if mode not in ("hybrid", "bm25", "dense"):
+            raise ValueError(f"Unsupported retrieval_mode: {retrieval_mode}")
 
         query_text = f"{issue_title} {issue_body}".strip()
         query_tokens = tokenize_path_and_text(query_text)
@@ -90,7 +106,7 @@ class HybridRetriever:
         # BM25 lexical scoring
         bm25_scores_dict: Dict[str, float] = {}
         top_lexical_files: List[str] = []
-        if self.bm25 and query_tokens:
+        if mode in ("hybrid", "bm25") and self.bm25 and query_tokens:
             raw_bm25_scores = self.bm25.get_scores(query_tokens)
             ranked_lexical_indices = np.argsort(raw_bm25_scores)[::-1]
             k_lex = min(top_k_lexical, len(self.file_paths))
@@ -103,7 +119,7 @@ class HybridRetriever:
         # Dense semantic scoring
         dense_sims_dict: Dict[str, float] = {}
         top_semantic_files: List[str] = []
-        if len(self.file_paths) > 0 and query_text:
+        if mode in ("hybrid", "dense") and len(self.file_paths) > 0 and query_text:
             query_emb = self.encoder.encode(
                 [query_text],
                 show_progress_bar=False,
@@ -120,27 +136,21 @@ class HybridRetriever:
                 dense_sims_dict[path] = sim
                 top_semantic_files.append(path)
 
-        # Candidate pool is the union of lexical and semantic matches
+        # Preserve RRF / retrieval relevance order rather than alphabetical path sorting
         candidate_set: Set[str] = set(top_lexical_files) | set(top_semantic_files)
+        lex_rank = {p: i + 1 for i, p in enumerate(top_lexical_files)}
+        sem_rank = {p: i + 1 for i, p in enumerate(top_semantic_files)}
 
-        # If union exceeds max_candidates, prioritize files with joint signals or higher combined ranks
-        if len(candidate_set) > max_candidates:
-            # Score each candidate by reciprocal rank in both retrieval lists
-            lex_rank = {p: i + 1 for i, p in enumerate(top_lexical_files)}
-            sem_rank = {p: i + 1 for i, p in enumerate(top_semantic_files)}
+        def priority_key(p: str) -> Tuple[float, float, float]:
+            rrf = 0.0
+            if p in lex_rank:
+                rrf += 1.0 / (60.0 + lex_rank[p])
+            if p in sem_rank:
+                rrf += 1.0 / (60.0 + sem_rank[p])
+            return (rrf, bm25_scores_dict.get(p, 0.0), dense_sims_dict.get(p, -1.0))
 
-            def priority_key(p: str) -> float:
-                score = 0.0
-                if p in lex_rank:
-                    score += 1.0 / lex_rank[p]
-                if p in sem_rank:
-                    score += 1.0 / sem_rank[p]
-                return score
-
-            sorted_candidates = sorted(list(candidate_set), key=priority_key, reverse=True)
-            candidate_list = sorted(sorted_candidates[:max_candidates])
-        else:
-            candidate_list = sorted(list(candidate_set))
+        sorted_candidates = sorted(list(candidate_set), key=priority_key, reverse=True)
+        candidate_list = sorted_candidates[:max_candidates]
 
         return CandidateRetrievalResult(
             candidate_files=candidate_list,

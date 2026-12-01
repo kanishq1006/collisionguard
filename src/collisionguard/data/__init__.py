@@ -5,6 +5,7 @@ from collisionguard.data.dataset import (
     TaskRecord,
     build_concurrent_pairs,
     clean_posix_path,
+    load_pairs_from_parquet,
     sanitize_task_record,
     verify_temporal_validity,
 )
@@ -20,6 +21,7 @@ __all__ = [
     "TaskRecord",
     "ConcurrentTaskPair",
     "clean_posix_path",
+    "load_pairs_from_parquet",
     "verify_temporal_validity",
     "sanitize_task_record",
     "build_concurrent_pairs",

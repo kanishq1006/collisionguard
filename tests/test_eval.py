@@ -218,3 +218,72 @@ def test_temporal_train_test_split_chronological_order():
     max_train_t0 = max(max(p.task_a.issue_created_at, p.task_b.issue_created_at) for p in train_pairs)
     min_test_t0 = min(max(p.task_a.issue_created_at, p.task_b.issue_created_at) for p in test_pairs)
     assert max_train_t0 <= min_test_t0
+
+
+def test_stage1_metrics_recall_at_precision_and_cluster_bootstrap():
+    from collisionguard.eval.metrics import (
+        cluster_bootstrap_ci,
+        compute_stage1_metrics,
+        paired_cluster_bootstrap_test,
+        recall_at_precision,
+    )
+
+    ranked = [["a.py", "b.py", "c.py"], ["x.py", "y.py", "z.py"]]
+    truths = [["a.py", "c.py"], ["y.py"]]
+    s1 = compute_stage1_metrics(ranked, truths)
+    assert s1["hit_at_10"] == 1.0
+    assert s1["hit_at_50"] == 1.0
+    assert s1["recall_at_10"] == 1.0
+    assert pytest.approx(s1["mrr"], rel=1e-4) == 0.75
+    assert 0.0 < s1["map"] <= 1.0
+
+    y_true = np.array([1, 1, 1, 0, 0, 0, 1, 0, 1, 0])
+    y_a = np.array([0.95, 0.90, 0.85, 0.40, 0.20, 0.10, 0.80, 0.30, 0.75, 0.15])
+    y_b = np.array([0.55, 0.50, 0.60, 0.55, 0.45, 0.40, 0.52, 0.48, 0.51, 0.49])
+    repos = [f"https://github.com/org/r{i // 2}" for i in range(10)]
+
+    r_p50 = recall_at_precision(y_true, y_a, min_precision=0.50)
+    assert r_p50 == 1.0
+
+    cis = cluster_bootstrap_ci(y_true, y_a, repos, n_resamples=100, random_state=42)
+    assert cis["pr_auc"]["ci_low"] <= cis["pr_auc"]["point"] <= cis["pr_auc"]["ci_high"]
+    assert "recall_at_p50" in cis
+
+    paired = paired_cluster_bootstrap_test(y_true, y_a, y_b, repos, metric_key="pr_auc", n_resamples=100, random_state=42)
+    assert paired["delta"] > 0.0
+    assert 0.0 <= paired["p_value"] <= 1.0
+
+
+def test_oof_leakage_auditor_and_taxonomy_shap():
+    from dataclasses import replace
+    # Construct multi-repo pairs where pre-t0 titles don't mention file names, so OOF contamination inflates metrics
+    pairs = []
+    repo_trees = {}
+    for i in range(8):
+        repo = f"https://github.com/org/leak_repo_{i}"
+        repo_trees[repo] = ["src/core.py", "src/helper.py", "tests/test_app.py", "README.md"]
+        is_conf = (i % 2 == 0)
+        mod_a = ["src/core.py"]
+        mod_b = ["src/core.py"] if is_conf else ["README.md"]
+        base_p = _make_pair(i, repo, f"2026-01-{i+1:02d}T10:00:00Z", 1 if is_conf else 0)
+        ta = replace(base_p.task_a, issue_title="General request alpha", issue_body="Investigate runtime issue", modified_files=mod_a)
+        tb = replace(base_p.task_b, issue_title="General request beta", issue_body="Improve behavior", modified_files=mod_b)
+        pairs.append(replace(base_p, task_a=ta, task_b=tb))
+
+    auditor = LeakageAuditor(random_state=42)
+    res = auditor.audit_pipeline_leakage(pairs, repo_trees, n_splits=4)
+    assert "clean_pr_auc" in res and "contaminated_pr_auc" in res
+    assert res["contaminated_pr_auc"] >= res["clean_pr_auc"]
+
+    # Taxonomy-grouped TreeSHAP
+    rng = np.random.default_rng(7)
+    X = rng.uniform(0.0, 1.0, size=(20, len(STAGE2_FEATURE_COLUMNS)))
+    y = np.array([1 if i < 12 else 0 for i in range(20)])
+    cats = ["content"] * 4 + ["modify_delete"] * 3 + ["add_add"] * 3 + ["rename_other"] * 2 + ["clean"] * 8
+    clf = ConflictRiskClassifier(n_estimators=15, min_child_samples=2, random_state=42).fit(X, y)
+    grouped = ConflictRiskExplainer(clf).compute_grouped_attributions(X, cats)
+
+    assert set(grouped.keys()) == {"content", "modify_delete", "add_add", "rename_other", "clean"}
+    assert grouped["content"]["count"] == 4
+    assert grouped["rename_other"]["count"] == 2
+    assert len(grouped["content"]["mean_abs_shap"]) == len(STAGE2_FEATURE_COLUMNS)

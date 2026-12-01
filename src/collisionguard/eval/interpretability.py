@@ -1,7 +1,7 @@
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -9,6 +9,7 @@ import shap
 
 from collisionguard.conflict.model import ConflictRiskClassifier
 from collisionguard.conflict.overlap import STAGE2_FEATURE_COLUMNS
+from collisionguard.eval.taxonomy import ConflictCategory
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +109,53 @@ class ConflictRiskExplainer:
         """Return top-k most influential features by mean absolute SHAP attribution."""
         attributions = self.compute_mean_abs_attributions(X)
         return list(attributions.items())[:top_k]
+
+    def compute_grouped_attributions(
+        self,
+        X: Union[pd.DataFrame, np.ndarray],
+        categories: Sequence[Union[ConflictCategory, str]],
+    ) -> Dict[str, Dict[str, Any]]:
+        """Compute mean absolute SHAP attributions grouped by structural conflict taxonomy."""
+        shap_matrix = self.explain(X)
+        cat_strs = [
+            c.value if isinstance(c, ConflictCategory) else str(c).lower()
+            for c in categories
+        ]
+
+        if len(cat_strs) != len(shap_matrix):
+            raise ValueError(
+                f"Length mismatch between categories ({len(cat_strs)}) and SHAP rows ({len(shap_matrix)})."
+            )
+
+        target_groups = [
+            ConflictCategory.CONTENT.value,
+            ConflictCategory.MODIFY_DELETE.value,
+            ConflictCategory.ADD_ADD.value,
+            ConflictCategory.RENAME_OTHER.value,
+            ConflictCategory.CLEAN.value,
+        ]
+
+        grouped: Dict[str, Dict[str, Any]] = {}
+        for grp in target_groups:
+            idxs = [i for i, c in enumerate(cat_strs) if c == grp]
+            if not idxs:
+                grouped[grp] = {
+                    "count": 0,
+                    "mean_abs_shap": {f: 0.0 for f in self.feature_names},
+                }
+                continue
+            sub = shap_matrix[idxs]
+            means = np.mean(np.abs(sub), axis=0)
+            attr = {
+                feat: round(float(means[j]) if j < len(means) else 0.0, 6)
+                for j, feat in enumerate(self.feature_names)
+            }
+            sorted_attr = dict(sorted(attr.items(), key=lambda kv: kv[1], reverse=True))
+            grouped[grp] = {
+                "count": len(idxs),
+                "mean_abs_shap": sorted_attr,
+            }
+        return grouped
 
     def export_attributions(
         self,

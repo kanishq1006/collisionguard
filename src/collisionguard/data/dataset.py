@@ -1,7 +1,9 @@
 from dataclasses import dataclass, field
 from datetime import datetime
+import json
 import logging
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
 
@@ -183,4 +185,178 @@ def build_concurrent_pairs(
         pairs.extend(repo_pairs)
 
     return pairs
+
+
+def _to_str_list(val: Any) -> List[str]:
+    if val is None:
+        return []
+    if isinstance(val, (list, tuple)):
+        items = val
+    elif hasattr(val, "tolist"):
+        items = val.tolist()
+    else:
+        return []
+    out: List[str] = []
+    for item in items:
+        s = clean_posix_path(str(item))
+        if s:
+            out.append(s)
+    return out
+
+
+def _normalize_primary_taxonomy(conflict_types: Any, label: int) -> str:
+    if label == 0:
+        return "clean"
+    raw_list: List[str] = []
+    if conflict_types is not None:
+        if isinstance(conflict_types, (list, tuple)):
+            raw_list = [str(x).strip().lower() for x in conflict_types if x]
+        elif hasattr(conflict_types, "tolist"):
+            raw_list = [str(x).strip().lower() for x in conflict_types.tolist() if x]
+    if any(t in ("modify/delete", "modify_delete") for t in raw_list):
+        return "modify_delete"
+    if any(t in ("add/add", "add_add") for t in raw_list):
+        return "add_add"
+    if any(t in ("rename/rename", "rename/delete", "rename/add", "file location", "distinct types", "directory/file", "rename_other") for t in raw_list):
+        return "rename_other"
+    return "content"
+
+
+def load_pairs_from_parquet(
+    parquet_path: str | Path,
+    snapshots_dir: Optional[str | Path] = None,
+    only_valid_t0: bool = False,
+) -> Tuple[List[ConcurrentTaskPair], Dict[str, List[str]], Dict[str, str], List[str]]:
+    """Load ConcurrentTaskPair list, repo_file_trees, snapshot map, and primary taxonomy from Parquet."""
+    df = pd.read_parquet(parquet_path)
+    if "is_valid" in df.columns:
+        df = df[df["is_valid"] == True]  # noqa: E712
+    if "evaluable" in df.columns:
+        df = df[df["evaluable"] == True]  # noqa: E712
+
+    snap_by_repo: Dict[str, List[str]] = {}
+    if snapshots_dir and Path(snapshots_dir).exists():
+        for sp in sorted(Path(snapshots_dir).glob("*.json")):
+            try:
+                with open(sp, "r", encoding="utf-8") as f:
+                    sd = json.load(f)
+                rurl = str(sd.get("repo_url") or "")
+                ft = sd.get("file_tree") or []
+                if rurl and ft and rurl not in snap_by_repo:
+                    snap_by_repo[rurl] = [clean_posix_path(x) for x in ft if clean_posix_path(x)]
+            except Exception:
+                continue
+
+    pairs: List[ConcurrentTaskPair] = []
+    repo_observed_files: Dict[str, Set[str]] = {}
+    task_snapshot_map: Dict[str, str] = {}
+    categories: List[str] = []
+
+    fallback_t = pd.Timestamp("2026-01-01T00:00:00Z")
+
+    for idx, row in enumerate(df.to_dict("records")):
+        repo_url = str(row.get("repo_url") or "").strip()
+        if not repo_url and row.get("repo"):
+            repo_url = f"https://github.com/{row['repo']}"
+
+        def _ts(val: Any, default: pd.Timestamp) -> pd.Timestamp:
+            if val is None or pd.isna(val):
+                return default
+            return pd.to_datetime(val, utc=True)
+
+        pr_open_a = _ts(row.get("pr_created_at_a"), fallback_t)
+        pr_close_a = _ts(row.get("pr_closed_at_a"), pr_open_a + pd.Timedelta(hours=2))
+        iss_t_a = _ts(row.get("issue_created_at_a"), pr_open_a)
+
+        pr_open_b = _ts(row.get("pr_created_at_b"), pr_open_a + pd.Timedelta(minutes=30))
+        pr_close_b = _ts(row.get("pr_closed_at_b"), pr_open_b + pd.Timedelta(hours=2))
+        iss_t_b = _ts(row.get("issue_created_at_b"), pr_open_b)
+
+        if only_valid_t0 and (iss_t_a > pr_open_a or iss_t_b > pr_open_b):
+            continue
+
+        title_a = str(row.get("issue_title_a") or row.get("pr_title_a") or "").strip()
+        body_a = str(row.get("issue_body_a") or row.get("pr_body_a") or "").strip()
+        title_b = str(row.get("issue_title_b") or row.get("pr_title_b") or "").strip()
+        body_b = str(row.get("issue_body_b") or row.get("pr_body_b") or "").strip()
+
+        if (not title_a and not body_a) or (not title_b and not body_b):
+            continue
+
+        mod_a = _to_str_list(row.get("modified_files_a"))
+        mod_b = _to_str_list(row.get("modified_files_b"))
+        conf_files = _to_str_list(row.get("conflict_files") if row.get("conflict_files") is not None else row.get("conflicted_files"))
+
+        repo_observed_files.setdefault(repo_url, set()).update(mod_a)
+        repo_observed_files[repo_url].update(mod_b)
+        repo_observed_files[repo_url].update(conf_files)
+
+        tid_a = str(row.get("task_id_a") or row.get("pr_id_a") or f"{repo_url}#PR_{row.get('pr_a', idx)}")
+        tid_b = str(row.get("task_id_b") or row.get("pr_id_b") or f"{repo_url}#PR_{row.get('pr_b', idx)}")
+
+        ta = TaskRecord(
+            task_id=tid_a,
+            repo_url=repo_url,
+            issue_id=str(row.get("issue_id_a") or tid_a),
+            issue_title=title_a,
+            issue_body=body_a,
+            issue_created_at=iss_t_a,
+            pr_created_at=pr_open_a,
+            pr_closed_at=pr_close_a,
+            modified_files=mod_a or conf_files,
+            agent_id=str(row["agent_a"]).strip() if row.get("agent_a") else None,
+            head_sha=str(row["head_sha_a"]).strip() if row.get("head_sha_a") and not pd.isna(row.get("head_sha_a")) else None,
+        )
+        tb = TaskRecord(
+            task_id=tid_b,
+            repo_url=repo_url,
+            issue_id=str(row.get("issue_id_b") or tid_b),
+            issue_title=title_b,
+            issue_body=body_b,
+            issue_created_at=iss_t_b,
+            pr_created_at=pr_open_b,
+            pr_closed_at=pr_close_b,
+            modified_files=mod_b or conf_files,
+            agent_id=str(row["agent_b"]).strip() if row.get("agent_b") else None,
+            head_sha=str(row["head_sha_b"]).strip() if row.get("head_sha_b") and not pd.isna(row.get("head_sha_b")) else None,
+        )
+
+        snap_p = row.get("snapshot_path")
+        if snap_p and not pd.isna(snap_p):
+            task_snapshot_map[tid_a] = str(snap_p)
+            task_snapshot_map[tid_b] = str(snap_p)
+
+        raw_lbl = row.get("is_conflict", row.get("label", 0))
+        if isinstance(raw_lbl, str):
+            lbl = 1 if raw_lbl.strip().upper() in ("1", "TRUE", "CONFLICT") else 0
+        else:
+            lbl = 1 if raw_lbl == 1 or raw_lbl is True else 0
+
+        ov_h = row.get("overlap_duration_hours")
+        if ov_h is None or pd.isna(ov_h):
+            start_o = max(pr_open_a, pr_open_b)
+            end_o = min(pr_close_a, pr_close_b)
+            ov_h = max(0.0, (end_o - start_o).total_seconds() / 3600.0) if start_o <= end_o else 0.0
+
+        pair = ConcurrentTaskPair(
+            pair_id=str(row.get("pair_id") or f"{tid_a}_{tid_b}"),
+            repo_url=repo_url,
+            task_a=ta,
+            task_b=tb,
+            overlap_duration_hours=float(ov_h),
+            base_commit=str(row["base_commit"]) if row.get("base_commit") and not pd.isna(row.get("base_commit")) else None,
+            label=lbl,
+            conflict_files=conf_files if lbl == 1 else [],
+        )
+        pairs.append(pair)
+        categories.append(_normalize_primary_taxonomy(row.get("conflict_types"), lbl))
+
+    repo_file_trees: Dict[str, List[str]] = {}
+    for repo_url, obs in repo_observed_files.items():
+        if repo_url in snap_by_repo and snap_by_repo[repo_url]:
+            repo_file_trees[repo_url] = snap_by_repo[repo_url]
+        else:
+            repo_file_trees[repo_url] = sorted(obs)
+
+    return pairs, repo_file_trees, task_snapshot_map, categories
 

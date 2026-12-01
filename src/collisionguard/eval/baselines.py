@@ -1,14 +1,23 @@
 from abc import ABC, abstractmethod
 import logging
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import lightgbm as lgb
 import numpy as np
+from sklearn.decomposition import PCA
 from sklearn.linear_model import LogisticRegression
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
 
 from collisionguard.conflict.model import ConflictRiskClassifier
-from collisionguard.conflict.overlap import compute_pairwise_overlap_features
+from collisionguard.conflict.overlap import (
+    STAGE2_FEATURE_COLUMNS,
+    compute_pairwise_overlap_features,
+    is_manifest_file,
+)
 from collisionguard.data.dataset import ConcurrentTaskPair, TaskRecord
-from collisionguard.localization.retrieval import HybridRetriever, tokenize_path_and_text
+from collisionguard.localization.retrieval import load_sentence_transformer, tokenize_path_and_text
 
 logger = logging.getLogger(__name__)
 
@@ -73,9 +82,7 @@ class TextSimilarityBaseline(BaseConflictBaseline):
 
     def _get_embedder(self):
         if self._embedder is None:
-            from sentence_transformers import SentenceTransformer
-
-            self._embedder = SentenceTransformer(self.model_name)
+            self._embedder = load_sentence_transformer(self.model_name)
         return self._embedder
 
     def _compute_cosine_similarities(self, pairs: List[ConcurrentTaskPair]) -> np.ndarray:
@@ -223,8 +230,8 @@ class TrueFileFootprintOracle(BaseConflictBaseline):
             feat = compute_pairwise_overlap_features(
                 probs_a,
                 probs_b,
-                issue_text_similarity=0.0,
-                repo_churn_14d=0.0,
+                issue_text_similarity=float(getattr(p, "issue_text_similarity", 0.0) or 0.0),
+                repo_churn_14d=float(getattr(p, "repo_churn_14d", 0.0) or 0.0),
                 agent_heterogeneity=agent_hetero,
                 duration_overlap_hours=_get_pair_overlap_hours(p),
             )
@@ -248,3 +255,241 @@ class TrueFileFootprintOracle(BaseConflictBaseline):
             return np.empty(0, dtype=float)
         X = self._extract_oracle_features(pairs)
         return self.classifier.predict_proba(X)
+
+
+def _pair_agent_heterogeneity(p: ConcurrentTaskPair) -> float:
+    ag_a = getattr(p.task_a, "agent_id", None)
+    ag_b = getattr(p.task_b, "agent_id", None)
+    return 1.0 if (ag_a and ag_b and ag_a != ag_b) else 0.0
+
+
+class LogisticRegressionBaseline(BaseConflictBaseline):
+    """Standardized logistic regression baseline over Stage 2 pairwise overlap features."""
+
+    def __init__(
+        self,
+        task_footprints: Optional[Dict[str, Dict[str, float]]] = None,
+        text_similarities: Optional[Dict[str, float]] = None,
+        repo_churn_map: Optional[Dict[str, float]] = None,
+        random_state: int = 42,
+    ):
+        self.task_footprints = task_footprints or {}
+        self.text_similarities = text_similarities or {}
+        self.repo_churn_map = repo_churn_map or {}
+        self.random_state = random_state
+        self.pipeline = Pipeline([
+            ("scaler", StandardScaler()),
+            ("clf", LogisticRegression(max_iter=1000, random_state=random_state)),
+        ])
+        self.is_fitted = False
+
+    def _build_feature_matrix(self, pairs: List[ConcurrentTaskPair]) -> np.ndarray:
+        if not pairs:
+            return np.empty((0, len(STAGE2_FEATURE_COLUMNS)), dtype=float)
+        rows = []
+        for p in pairs:
+            probs_a = self.task_footprints.get(p.task_a.task_id, {})
+            probs_b = self.task_footprints.get(p.task_b.task_id, {})
+            if not probs_a and not probs_b:
+                # Fallback heuristic from tokenized issue text if footprints were omitted
+                toks_a = set(tokenize_path_and_text(f"{p.task_a.issue_title} {p.task_a.issue_body}"))
+                toks_b = set(tokenize_path_and_text(f"{p.task_b.issue_title} {p.task_b.issue_body}"))
+                probs_a = {t: 0.5 for t in toks_a}
+                probs_b = {t: 0.5 for t in toks_b}
+            feat = compute_pairwise_overlap_features(
+                probs_a,
+                probs_b,
+                issue_text_similarity=float(self.text_similarities.get(p.pair_id, 0.0)),
+                repo_churn_14d=float(self.repo_churn_map.get(p.pair_id, self.repo_churn_map.get(p.repo_url, 0.0))),
+                agent_heterogeneity=_pair_agent_heterogeneity(p),
+                duration_overlap_hours=_get_pair_overlap_hours(p),
+            )
+            rows.append(feat.to_array())
+        return np.array(rows, dtype=float)
+
+    def fit(
+        self,
+        pairs: List[ConcurrentTaskPair],
+        y: Optional[np.ndarray] = None,
+        X: Optional[np.ndarray] = None,
+    ) -> "LogisticRegressionBaseline":
+        if not pairs and X is None:
+            return self
+        X_mat = X if X is not None else self._build_feature_matrix(pairs)
+        if y is None:
+            y = np.array([_get_pair_label(p) for p in pairs])
+        if len(np.unique(y)) > 1:
+            self.pipeline.fit(X_mat, y)
+            self.is_fitted = True
+        else:
+            self._const_prob = float(np.mean(y)) if len(y) > 0 else 0.5
+            self.is_fitted = False
+        return self
+
+    def predict_proba(
+        self,
+        pairs: List[ConcurrentTaskPair],
+        X: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        if not pairs and X is None:
+            return np.empty(0, dtype=float)
+        X_mat = X if X is not None else self._build_feature_matrix(pairs)
+        if not self.is_fitted:
+            return np.full(len(X_mat), getattr(self, "_const_prob", 0.5), dtype=float)
+        return self.pipeline.predict_proba(X_mat)[:, 1]
+
+
+class SingleStageNoFootprintBaseline(BaseConflictBaseline):
+    """Direct LightGBM conflict classifier using text embeddings and context without Stage 1 file footprints."""
+
+    def __init__(
+        self,
+        model_name: str = "all-MiniLM-L6-v2",
+        n_pca_components: int = 32,
+        repo_churn_map: Optional[Dict[str, float]] = None,
+        n_estimators: int = 100,
+        random_state: int = 42,
+    ):
+        self.model_name = model_name
+        self.n_pca_components = n_pca_components
+        self.repo_churn_map = repo_churn_map or {}
+        self.n_estimators = n_estimators
+        self.random_state = random_state
+        self._embedder = None
+        self._emb_cache: Dict[str, np.ndarray] = {}
+        self.pca: Optional[PCA] = None
+        self.clf: Optional[lgb.LGBMClassifier] = None
+        self.is_fitted = False
+
+    def _get_embedder(self):
+        if self._embedder is None:
+            self._embedder = load_sentence_transformer(self.model_name)
+        return self._embedder
+
+    def _encode_tasks(self, pairs: List[ConcurrentTaskPair]) -> Tuple[np.ndarray, np.ndarray]:
+        embedder = self._get_embedder()
+        missing_tasks: List[TaskRecord] = []
+        for p in pairs:
+            for t in (p.task_a, p.task_b):
+                if t.task_id not in self._emb_cache:
+                    missing_tasks.append(t)
+
+        if missing_tasks:
+            seen: Set[str] = set()
+            unique_missing: List[TaskRecord] = []
+            for t in missing_tasks:
+                if t.task_id not in seen:
+                    seen.add(t.task_id)
+                    unique_missing.append(t)
+            texts = [f"{t.issue_title} {t.issue_body}".strip() or "empty issue" for t in unique_missing]
+            embs = embedder.encode(texts, show_progress_bar=False, convert_to_numpy=True, normalize_embeddings=True)
+            for t, emb in zip(unique_missing, embs):
+                self._emb_cache[t.task_id] = emb
+
+        concats = []
+        scalars = []
+        for p in pairs:
+            ea = self._emb_cache[p.task_a.task_id]
+            eb = self._emb_cache[p.task_b.task_id]
+            cos_sim = float(np.dot(ea, eb))
+            churn = float(self.repo_churn_map.get(p.pair_id, self.repo_churn_map.get(p.repo_url, 0.0)))
+            dur = _get_pair_overlap_hours(p)
+            hetero = _pair_agent_heterogeneity(p)
+            concats.append(np.concatenate([ea, eb]))
+            scalars.append([cos_sim, churn, dur, hetero])
+
+        return np.asarray(concats, dtype=np.float32), np.asarray(scalars, dtype=np.float32)
+
+    def fit(self, pairs: List[ConcurrentTaskPair], y: Optional[np.ndarray] = None) -> "SingleStageNoFootprintBaseline":
+        if not pairs:
+            return self
+        if y is None:
+            y = np.array([_get_pair_label(p) for p in pairs])
+
+        concats, scalars = self._encode_tasks(pairs)
+        n_comp = min(self.n_pca_components, concats.shape[0], concats.shape[1])
+        self.pca = PCA(n_components=max(1, n_comp), random_state=self.random_state)
+        reduced = self.pca.fit_transform(concats)
+        X = np.hstack([reduced, scalars])
+
+        self.clf = lgb.LGBMClassifier(
+            objective="binary",
+            n_estimators=self.n_estimators,
+            learning_rate=0.05,
+            num_leaves=31,
+            min_child_samples=5,
+            random_state=self.random_state,
+            verbose=-1,
+        )
+        self.clf.fit(X, y)
+        self.is_fitted = True
+        return self
+
+    def predict_proba(self, pairs: List[ConcurrentTaskPair]) -> np.ndarray:
+        if not pairs:
+            return np.empty(0, dtype=float)
+        if not self.is_fitted or self.clf is None or self.pca is None:
+            raise RuntimeError("SingleStageNoFootprintBaseline must be fitted before predict_proba.")
+        concats, scalars = self._encode_tasks(pairs)
+        reduced = self.pca.transform(concats)
+        X = np.hstack([reduced, scalars])
+        return self.clf.predict_proba(X)[:, 1]
+
+
+class OwhadiKareshkPostExecBaseline(BaseConflictBaseline):
+    """Post-execution baseline (Owhadi-Kareshk et al.) using true PR modified file sets."""
+
+    def __init__(self, n_estimators: int = 100, random_state: int = 42):
+        self.n_estimators = n_estimators
+        self.random_state = random_state
+        self.clf: Optional[lgb.LGBMClassifier] = None
+        self.is_fitted = False
+
+    def _extract_post_exec_features(self, pairs: List[ConcurrentTaskPair]) -> np.ndarray:
+        rows = []
+        for p in pairs:
+            files_a = set(p.task_a.modified_files)
+            files_b = set(p.task_b.modified_files)
+            inter = files_a & files_b
+            union = files_a | files_b
+
+            n_a = float(len(files_a))
+            n_b = float(len(files_b))
+            overlap_cnt = float(len(inter))
+            mod_jaccard = float(len(inter)) / float(len(union)) if union else 0.0
+            has_manifest = 1.0 if any(is_manifest_file(f) for f in inter) else 0.0
+
+            exts_a = {Path(f).suffix.lower() for f in files_a if Path(f).suffix}
+            exts_b = {Path(f).suffix.lower() for f in files_b if Path(f).suffix}
+            ext_union = exts_a | exts_b
+            ext_overlap = float(len(exts_a & exts_b)) / float(len(ext_union)) if ext_union else 0.0
+
+            rows.append([n_a, n_b, overlap_cnt, mod_jaccard, has_manifest, ext_overlap])
+        return np.asarray(rows, dtype=np.float32) if rows else np.empty((0, 6), dtype=np.float32)
+
+    def fit(self, pairs: List[ConcurrentTaskPair], y: Optional[np.ndarray] = None) -> "OwhadiKareshkPostExecBaseline":
+        if not pairs:
+            return self
+        if y is None:
+            y = np.array([_get_pair_label(p) for p in pairs])
+        X = self._extract_post_exec_features(pairs)
+        self.clf = lgb.LGBMClassifier(
+            objective="binary",
+            n_estimators=self.n_estimators,
+            learning_rate=0.05,
+            num_leaves=15,
+            min_child_samples=5,
+            random_state=self.random_state,
+            verbose=-1,
+        )
+        self.clf.fit(X, y)
+        self.is_fitted = True
+        return self
+
+    def predict_proba(self, pairs: List[ConcurrentTaskPair]) -> np.ndarray:
+        if not pairs:
+            return np.empty(0, dtype=float)
+        if not self.is_fitted or self.clf is None:
+            raise RuntimeError("OwhadiKareshkPostExecBaseline must be fitted before predict_proba.")
+        X = self._extract_post_exec_features(pairs)
+        return self.clf.predict_proba(X)[:, 1]
