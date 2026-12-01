@@ -25,3 +25,18 @@ data/interim/
 build/
 dist/
 *.egg-info/
+
+# LaTeX build intermediates
+*.aux
+*.bbl
+*.blg
+*.out
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+
+# Windows / WSL metadata
+*Zone.Identifier
+
+# Raw and extracted datasets (keep summary CSVs tracked explicitly)
+data/seed_pairs.json
