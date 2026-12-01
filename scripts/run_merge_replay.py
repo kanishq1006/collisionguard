@@ -9,11 +9,15 @@ data/processed/labeled_pairs.parquet.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import logging
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
+import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import pandas as pd
@@ -30,12 +34,14 @@ def _safe_repo_slug(repo_url: str) -> str:
 
 
 def _run_git(args: List[str], timeout: int = 60) -> subprocess.CompletedProcess:
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     return subprocess.run(
         ["git", *args],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         timeout=timeout,
+        env=env,
         check=False,
     )
 
@@ -73,8 +79,11 @@ def ensure_bare_repo(repo_url: str, cache_dir: Path, timeout: int = 60) -> Tuple
 def _commit_exists(repo_dir: Path, sha: Optional[str]) -> bool:
     if not sha or str(sha).lower() in ("none", "nan", ""):
         return False
-    proc = _run_git(["-C", str(repo_dir), "cat-file", "-e", f"{sha}^{{commit}}"], timeout=15)
-    return proc.returncode == 0
+    try:
+        proc = _run_git(["-C", str(repo_dir), "cat-file", "-e", f"{sha}^{{commit}}"], timeout=45)
+        return proc.returncode == 0
+    except (subprocess.TimeoutExpired, Exception):
+        return False
 
 
 def ensure_pr_commit(
@@ -91,20 +100,20 @@ def ensure_pr_commit(
     if pr_number is not None and not pd.isna(pr_number):
         pr_num = int(pr_number)
         ref_name = f"refs/pr/{pr_num}"
-        check = _run_git(["-C", str(repo_dir), "rev-parse", "--verify", ref_name], timeout=15)
-        if check.returncode == 0 and check.stdout.strip():
-            return check.stdout.strip()
-
         try:
+            check = _run_git(["-C", str(repo_dir), "rev-parse", "--verify", ref_name], timeout=30)
+            if check.returncode == 0 and check.stdout.strip():
+                return check.stdout.strip()
+
             fetch = _run_git(
                 ["-C", str(repo_dir), "fetch", "--filter=blob:none", "origin", f"pull/{pr_num}/head:{ref_name}"],
                 timeout=timeout,
             )
             if fetch.returncode == 0:
-                rev = _run_git(["-C", str(repo_dir), "rev-parse", ref_name], timeout=15)
+                rev = _run_git(["-C", str(repo_dir), "rev-parse", ref_name], timeout=30)
                 if rev.returncode == 0 and rev.stdout.strip():
                     return rev.stdout.strip()
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, Exception):
             logger.warning("Timed out fetching pull/%d/head in %s", pr_num, repo_dir)
 
     if sha_str:
@@ -115,7 +124,7 @@ def ensure_pr_commit(
             )
             if fetch_sha.returncode == 0 and _commit_exists(repo_dir, sha_str):
                 return sha_str
-        except subprocess.TimeoutExpired:
+        except (subprocess.TimeoutExpired, Exception):
             pass
 
     return None
@@ -240,6 +249,105 @@ def load_seed_pair_keys(seed_file: Optional[Path]) -> Set[Tuple[str, int, int]]:
     return keys
 
 
+def _process_repo_batch(
+    repo_url: str,
+    repo_rows: List[Dict[str, Any]],
+    cache_dir: Path,
+    snapshot_dir: Path,
+    timeout: int,
+) -> Tuple[str, List[Dict[str, Any]]]:
+    """Clone bare repo once, replay all pending pairs, extract pre-t0 snapshots, then delete bare clone."""
+    slug = _safe_repo_slug(repo_url)
+    expected_clone_dir = cache_dir / f"{slug}.git"
+    records: List[Dict[str, Any]] = []
+    try:
+        repo_dir, clone_err = ensure_bare_repo(repo_url, cache_dir, timeout=timeout)
+        for row in repo_rows:
+            pid = str(row["pair_id"])
+            if repo_dir is None:
+                rec = {
+                    "pair_id": pid,
+                    "repo_url": repo_url,
+                    "is_valid": False,
+                    "label": -1,
+                    "base_commit": None,
+                    "conflict_files": [],
+                    "conflict_types": [],
+                    "has_manifest_conflict": False,
+                    "drop_reason": clone_err or "clone_failed",
+                    "snapshot_path": None,
+                }
+            else:
+                ref_a = ensure_pr_commit(repo_dir, row.get("head_sha_a"), row.get("pr_number_a"), timeout=timeout)
+                ref_b = ensure_pr_commit(repo_dir, row.get("head_sha_b"), row.get("pr_number_b"), timeout=timeout)
+
+                if not ref_a or not ref_b:
+                    rec = {
+                        "pair_id": pid,
+                        "repo_url": repo_url,
+                        "is_valid": False,
+                        "label": -1,
+                        "base_commit": None,
+                        "conflict_files": [],
+                        "conflict_types": [],
+                        "has_manifest_conflict": False,
+                        "drop_reason": "missing_pr_refs",
+                        "snapshot_path": None,
+                    }
+                else:
+                    try:
+                        replay_res = evaluate_merge_tree(repo_dir, ref_a, ref_b)
+                        snap_path = None
+                        if replay_res.is_valid and replay_res.base_commit:
+                            t0_candidates = [
+                                str(t)
+                                for t in (row.get("issue_created_at_a"), row.get("issue_created_at_b"))
+                                if t is not None and not pd.isna(t)
+                            ]
+                            t0_iso = min(t0_candidates) if t0_candidates else ""
+                            snap = extract_pre_t0_snapshot(
+                                repo_dir=repo_dir,
+                                repo_url=repo_url,
+                                base_sha=replay_res.base_commit,
+                                t0_iso=t0_iso,
+                                snapshot_dir=snapshot_dir,
+                                timeout=timeout,
+                            )
+                            snap_path = str(snap) if snap else None
+
+                        rec = {
+                            "pair_id": pid,
+                            "repo_url": repo_url,
+                            "is_valid": bool(replay_res.is_valid),
+                            "label": int(replay_res.label),
+                            "base_commit": replay_res.base_commit,
+                            "conflict_files": replay_res.conflicting_files,
+                            "conflict_types": replay_res.conflict_types,
+                            "has_manifest_conflict": bool(replay_res.has_manifest_conflict),
+                            "drop_reason": replay_res.drop_reason or replay_res.error_message,
+                            "snapshot_path": snap_path,
+                        }
+                    except Exception as exc:
+                        rec = {
+                            "pair_id": pid,
+                            "repo_url": repo_url,
+                            "is_valid": False,
+                            "label": -1,
+                            "base_commit": None,
+                            "conflict_files": [],
+                            "conflict_types": [],
+                            "has_manifest_conflict": False,
+                            "drop_reason": f"replay_error: {exc}",
+                            "snapshot_path": None,
+                        }
+            records.append(rec)
+    finally:
+        # Delete temporary bare clone immediately so disk usage stays bounded
+        if expected_clone_dir.exists():
+            shutil.rmtree(expected_clone_dir, ignore_errors=True)
+    return repo_url, records
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Checkpointed batch git merge-tree replay runner.")
     parser.add_argument("--input", type=str, default="data/interim/candidate_pairs.parquet", help="Candidate pairs parquet")
@@ -251,6 +359,7 @@ def main() -> None:
     parser.add_argument("--skip-existing", action="store_true", help="Skip pairs already in checkpoint or seed_pairs.json")
     parser.add_argument("--limit", type=int, default=0, help="Max new pairs to replay in this run (0 = no limit)")
     parser.add_argument("--timeout", type=int, default=60, help="Git clone/fetch timeout in seconds")
+    parser.add_argument("--workers", type=int, default=1, help="Concurrent repository replay workers (default: 1)")
     args = parser.parse_args()
 
     input_path = Path(args.input)
@@ -306,85 +415,68 @@ def main() -> None:
     newly_processed = 0
     valid_count = 0
     conflict_count = 0
+    dropped_count = 0
+    total_repos = len(by_repo)
+    start_time = time.monotonic()
+
+    def _record_repo_results(repo_idx: int, repo_url: str, recs: List[Dict[str, Any]], ckpt_f: Any) -> None:
+        nonlocal newly_processed, valid_count, conflict_count, dropped_count
+        for rec in recs:
+            ckpt_f.write(json.dumps(rec) + "\n")
+            completed_map[str(rec["pair_id"])] = rec
+            newly_processed += 1
+            if rec["is_valid"]:
+                valid_count += 1
+                if rec["label"] == 1:
+                    conflict_count += 1
+            else:
+                dropped_count += 1
+        ckpt_f.flush()
+        if repo_idx % 25 == 0 or repo_idx == total_repos:
+            elapsed = time.monotonic() - start_time
+            msg = (
+                f"PROGRESS [{repo_idx}/{total_repos} repos]: "
+                f"valid={valid_count}, dropped={dropped_count}, "
+                f"conflicts={conflict_count}, elapsed={elapsed:.1f}s"
+            )
+            logger.info(msg)
+            print(msg, flush=True)
 
     with open(checkpoint_path, "a", encoding="utf-8") as ckpt_f:
-        for repo_idx, (repo_url, repo_rows) in enumerate(by_repo.items(), start=1):
-            logger.info("[%d/%d] Processing %d pair(s) in %s", repo_idx, len(by_repo), len(repo_rows), repo_url)
-            repo_dir, clone_err = ensure_bare_repo(repo_url, cache_dir, timeout=args.timeout)
-
-            for row in repo_rows:
-                pid = str(row["pair_id"])
-                if repo_dir is None:
-                    rec = {
-                        "pair_id": pid,
-                        "repo_url": repo_url,
-                        "is_valid": False,
-                        "label": -1,
-                        "base_commit": None,
-                        "conflict_files": [],
-                        "conflict_types": [],
-                        "has_manifest_conflict": False,
-                        "drop_reason": clone_err or "clone_failed",
-                        "snapshot_path": None,
-                    }
-                else:
-                    ref_a = ensure_pr_commit(repo_dir, row.get("head_sha_a"), row.get("pr_number_a"), timeout=args.timeout)
-                    ref_b = ensure_pr_commit(repo_dir, row.get("head_sha_b"), row.get("pr_number_b"), timeout=args.timeout)
-
-                    if not ref_a or not ref_b:
-                        rec = {
-                            "pair_id": pid,
-                            "repo_url": repo_url,
-                            "is_valid": False,
-                            "label": -1,
-                            "base_commit": None,
-                            "conflict_files": [],
-                            "conflict_types": [],
-                            "has_manifest_conflict": False,
-                            "drop_reason": "missing_pr_refs",
-                            "snapshot_path": None,
-                        }
-                    else:
-                        replay_res = evaluate_merge_tree(repo_dir, ref_a, ref_b)
-                        snap_path = None
-                        if replay_res.is_valid and replay_res.base_commit:
-                            t0_candidates = [
-                                str(t)
-                                for t in (row.get("issue_created_at_a"), row.get("issue_created_at_b"))
-                                if t is not None and not pd.isna(t)
-                            ]
-                            t0_iso = min(t0_candidates) if t0_candidates else ""
-                            snap = extract_pre_t0_snapshot(
-                                repo_dir=repo_dir,
-                                repo_url=repo_url,
-                                base_sha=replay_res.base_commit,
-                                t0_iso=t0_iso,
-                                snapshot_dir=snapshot_dir,
-                                timeout=args.timeout,
-                            )
-                            snap_path = str(snap) if snap else None
-
-                        rec = {
-                            "pair_id": pid,
-                            "repo_url": repo_url,
-                            "is_valid": bool(replay_res.is_valid),
-                            "label": int(replay_res.label),
-                            "base_commit": replay_res.base_commit,
-                            "conflict_files": replay_res.conflicting_files,
-                            "conflict_types": replay_res.conflict_types,
-                            "has_manifest_conflict": bool(replay_res.has_manifest_conflict),
-                            "drop_reason": replay_res.drop_reason or replay_res.error_message,
-                            "snapshot_path": snap_path,
-                        }
-
-                ckpt_f.write(json.dumps(rec) + "\n")
-                ckpt_f.flush()
-                completed_map[pid] = rec
-                newly_processed += 1
-                if rec["is_valid"]:
-                    valid_count += 1
-                    if rec["label"] == 1:
-                        conflict_count += 1
+        if args.workers <= 1:
+            for repo_idx, (repo_url, repo_rows) in enumerate(by_repo.items(), start=1):
+                logger.info("[%d/%d] Processing %d pair(s) in %s", repo_idx, total_repos, len(repo_rows), repo_url)
+                _, recs = _process_repo_batch(repo_url, repo_rows, cache_dir, snapshot_dir, args.timeout)
+                _record_repo_results(repo_idx, repo_url, recs, ckpt_f)
+        else:
+            with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+                futures = {
+                    pool.submit(_process_repo_batch, repo_url, repo_rows, cache_dir, snapshot_dir, args.timeout): repo_url
+                    for repo_url, repo_rows in by_repo.items()
+                }
+                for repo_idx, fut in enumerate(as_completed(futures), start=1):
+                    r_url = futures[fut]
+                    try:
+                        repo_url, recs = fut.result()
+                    except Exception as exc:
+                        logger.warning("Repo worker failed for %s: %s", r_url, exc)
+                        repo_url = r_url
+                        recs = [
+                            {
+                                "pair_id": str(row["pair_id"]),
+                                "repo_url": r_url,
+                                "is_valid": False,
+                                "label": -1,
+                                "base_commit": None,
+                                "conflict_files": [],
+                                "conflict_types": [],
+                                "has_manifest_conflict": False,
+                                "drop_reason": f"worker_error: {exc}",
+                                "snapshot_path": None,
+                            }
+                            for row in by_repo[r_url]
+                        ]
+                    _record_repo_results(repo_idx, repo_url, recs, ckpt_f)
 
     # Merge completed replay results with candidate_pairs metadata and write labeled_pairs.parquet
     if completed_map:

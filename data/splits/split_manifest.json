@@ -1,0 +1,32 @@
+{
+  "source_file": "data/processed/labeled_pairs.parquet",
+  "holdout_frac": 0.2,
+  "random_state": 42,
+  "repo_overlap_count": 0,
+  "train_dev": {
+    "n_pairs": 1538,
+    "n_repos": 296,
+    "n_conflicts": 288,
+    "conflict_rate": 0.1873
+  },
+  "holdout_test": {
+    "n_pairs": 398,
+    "n_repos": 74,
+    "n_conflicts": 84,
+    "conflict_rate": 0.2111
+  },
+  "temporal_split": {
+    "train": {
+      "n_pairs": 1549,
+      "n_repos": 295,
+      "n_conflicts": 285,
+      "conflict_rate": 0.184
+    },
+    "test": {
+      "n_pairs": 387,
+      "n_repos": 115,
+      "n_conflicts": 87,
+      "conflict_rate": 0.2248
+    }
+  }
+}

@@ -132,11 +132,16 @@ def evaluate_merge_tree(repo_dir: str | Path, commit_a: str, commit_b: str) -> M
     ]
 
     try:
+        import os
+
+        git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
         proc = subprocess.run(
             modern_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            timeout=90,
+            env=git_env,
             check=False,
         )
 
@@ -188,6 +193,8 @@ def evaluate_merge_tree(repo_dir: str | Path, commit_a: str, commit_b: str) -> M
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            timeout=90,
+            env=git_env,
             check=False,
         )
 
@@ -244,6 +251,14 @@ def evaluate_merge_tree(repo_dir: str | Path, commit_a: str, commit_b: str) -> M
             has_manifest_conflict=has_manifest,
         )
 
+    except subprocess.TimeoutExpired:
+        return MergeReplayResult(
+            label=-1,
+            is_valid=False,
+            base_commit=base,
+            error_message="git merge-tree timed out",
+            drop_reason="merge_tree_timeout",
+        )
     except Exception as exc:
         return MergeReplayResult(
             label=-1,
