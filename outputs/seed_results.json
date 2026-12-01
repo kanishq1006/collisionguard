@@ -1,0 +1,57 @@
+{
+  "dataset": "Xu et al. (AIDev Seed Replication)",
+  "total_pairs_corpus": 747,
+  "evaluable_pairs": 716,
+  "conflicts": 167,
+  "clean": 549,
+  "conflict_rate": 0.2332,
+  "stage1_localization": {
+    "hit_at_10": 0.9979,
+    "hit_at_50": 0.9993,
+    "mrr": 0.6601
+  },
+  "stage2_evaluation_5fold_groupkfold": [
+    {
+      "model": "Base Rate",
+      "roc_auc": 0.5,
+      "pr_auc": 0.2332,
+      "ece": 0.0584,
+      "brier": 0.1805
+    },
+    {
+      "model": "Text Cosine",
+      "roc_auc": 0.8542,
+      "pr_auc": 0.8207,
+      "ece": 0.1865,
+      "brier": 0.1266
+    },
+    {
+      "model": "BM25 Heuristic",
+      "roc_auc": 0.9915,
+      "pr_auc": 0.9428,
+      "ece": 0.026,
+      "brier": 0.0164
+    },
+    {
+      "model": "CollisionGuard (Raw)",
+      "roc_auc": 0.99,
+      "pr_auc": 0.9704,
+      "ece": 0.0141,
+      "brier": 0.0134
+    },
+    {
+      "model": "CollisionGuard (Cal.)",
+      "roc_auc": 0.9822,
+      "pr_auc": 0.9622,
+      "ece": 0.0157,
+      "brier": 0.014
+    },
+    {
+      "model": "True Footprint Oracle",
+      "roc_auc": 1.0,
+      "pr_auc": 1.0,
+      "ece": 0.0024,
+      "brier": 0.0
+    }
+  ]
+}
