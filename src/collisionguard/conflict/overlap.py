@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 import logging
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Optional, Set
 
 import numpy as np
@@ -11,6 +12,8 @@ MANIFEST_FILENAMES: Set[str] = {
     "package.json",
     "package-lock.json",
     "yarn.lock",
+    "pnpm-lock.yaml",
+    "npm-shrinkwrap.json",
     "pom.xml",
     "cargo.toml",
     "cargo.lock",
@@ -18,10 +21,27 @@ MANIFEST_FILENAMES: Set[str] = {
     "pyproject.toml",
     "setup.py",
     "setup.cfg",
+    "poetry.lock",
+    "pipfile",
+    "pipfile.lock",
+    "uv.lock",
     "go.mod",
     "go.sum",
     "build.gradle",
+    "gradle.lockfile",
     "gemfile",
+    "gemfile.lock",
+    "composer.json",
+    "composer.lock",
+    "pubspec.yaml",
+    "pubspec.lock",
+    "mix.exs",
+    "mix.lock",
+    "podfile",
+    "podfile.lock",
+    "bun.lock",
+    "bun.lockb",
+    "packages.lock.json",
     "cmakelists.txt",
     "dockerfile",
     "makefile",
@@ -54,7 +74,15 @@ class PairwiseOverlapFeatures:
 def is_manifest_file(file_path: str) -> bool:
     """Check if file is a build configuration, dependency, or manifest file."""
     name = Path(file_path).name.lower()
-    return name in MANIFEST_FILENAMES
+    if name in MANIFEST_FILENAMES:
+        return True
+    if name.startswith("requirements") and name.endswith(".txt"):
+        return True
+    if name.endswith((".csproj", ".gemspec")):
+        return True
+    if re.search(r"build\.gradle(\.kts)?$", name):
+        return True
+    return False
 
 
 def sanitize_prob(p: Any) -> float:

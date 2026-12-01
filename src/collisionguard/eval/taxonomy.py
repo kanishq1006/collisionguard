@@ -17,17 +17,87 @@ class ConflictCategory(str, Enum):
     CONTENT = "content"
     MODIFY_DELETE = "modify_delete"
     ADD_ADD = "add_add"
+    RENAME_OTHER = "rename_other"
     CLEAN = "clean"
+
+
+_CONFLICT_HEADER_RE = re.compile(r"^CONFLICT\s*\(([^)]+)\):\s*(.+)$")
+
+
+def _extract_path_from_conflict_message(conflict_type: str, message: str) -> str:
+    """Extract the primary file path from a Git merge-tree CONFLICT message."""
+    ctype = conflict_type.strip().lower()
+    msg = message.strip()
+
+    # "Merge conflict in <path>" (content, add/add, etc.)
+    match_in = re.search(r"Merge conflict in\s+(.+?)\s*$", msg)
+    if match_in:
+        return match_in.group(1).strip().strip("\"'")
+
+    # "Rename <old>-><new> in ..." (rename/rename)
+    match_rename_arrow = re.match(r"Rename\s+(.+?)->.+?\s+in\s+", msg)
+    if match_rename_arrow:
+        return match_rename_arrow.group(1).strip().strip("\"'")
+
+    # "<old> renamed to <new> in ..." (rename/delete, rename/rename)
+    match_renamed_to = re.match(r"(.+?)\s+renamed to\s+", msg)
+    if match_renamed_to:
+        return match_renamed_to.group(1).strip().strip("\"'")
+
+    # "<path> deleted in ..." (modify/delete, rename/delete)
+    match_deleted = re.match(r"(.+?)\s+deleted in\s+", msg)
+    if match_deleted:
+        return match_deleted.group(1).strip().strip("\"'")
+
+    # "<path> added in ..." (file location)
+    match_added = re.match(r"(.+?)\s+added in\s+", msg)
+    if match_added:
+        return match_added.group(1).strip().strip("\"'")
+
+    # "... in <path>" fallback (e.g. directory/file, distinct types)
+    match_tail_in = re.search(r"\bin\s+([^\s]+)\s*$", msg)
+    if match_tail_in and ctype not in ("modify/delete", "rename/delete"):
+        return match_tail_in.group(1).strip().strip("\"'")
+
+    # Final fallback: first whitespace-delimited token
+    parts = msg.split()
+    return parts[0].strip().strip("\"'") if parts else ""
+
+
+def _map_conflict_header_type(conflict_type: str) -> ConflictCategory:
+    """Map raw Git CONFLICT (<type>) label into ConflictCategory."""
+    ctype = conflict_type.strip().lower()
+    if ctype == "content":
+        return ConflictCategory.CONTENT
+    if ctype == "modify/delete":
+        return ConflictCategory.MODIFY_DELETE
+    if ctype == "add/add":
+        return ConflictCategory.ADD_ADD
+    return ConflictCategory.RENAME_OTHER
+
+
+def _extract_legacy_stage_path(lines: List[str], start_idx: int) -> str:
+    """Extract file path from indented stage lines following a legacy merge-tree header."""
+    for next_line in lines[start_idx + 1 : start_idx + 6]:
+        stripped = next_line.strip()
+        if not stripped:
+            break
+        parts = stripped.split(None, 3)
+        if len(parts) >= 4 and parts[0] in ("our", "their", "base", "result"):
+            return parts[3].strip()
+    return ""
 
 
 def parse_merge_tree_conflicts(stdout: str) -> List[Tuple[ConflictCategory, str]]:
     """Parse git merge-tree stdout into structural conflict categories and file paths.
 
-    Handles both Git 2.38+ messages format and legacy 3-way text outputs:
+    Handles both Git 2.38+ `--messages` output:
     - CONFLICT (content): Merge conflict in <file>
     - CONFLICT (modify/delete): <file> deleted in ... and modified in ...
     - CONFLICT (add/add): Merge conflict in <file>
-    - Legacy 'changed in both', 'added in both', 'deleted in our/their'
+    - CONFLICT (rename/rename | rename/delete | rename/add | file location | distinct types | directory/file): ...
+    And legacy 3-way text outputs:
+    - 'changed in both', 'added in both', 'deleted in our/their'
     """
     if not stdout:
         return []
@@ -37,14 +107,20 @@ def parse_merge_tree_conflicts(stdout: str) -> List[Tuple[ConflictCategory, str]
 
     for idx, line in enumerate(lines):
         line_clean = line.strip()
-
-        # 1. Modify/Delete conflicts
-        if "CONFLICT (modify/delete):" in line_clean:
-            match = re.search(r"CONFLICT \(modify/delete\):\s*([^\s]+)", line_clean)
-            file_path = match.group(1).strip() if match else ""
-            if file_path:
-                results.append((ConflictCategory.MODIFY_DELETE, file_path))
+        if not line_clean:
             continue
+
+        # Modern Git 2.38+ CONFLICT (<type>): <message>
+        header_match = _CONFLICT_HEADER_RE.match(line_clean)
+        if header_match:
+            raw_type, msg = header_match.group(1), header_match.group(2)
+            category = _map_conflict_header_type(raw_type)
+            file_path = _extract_path_from_conflict_message(raw_type, msg)
+            if file_path:
+                results.append((category, file_path))
+            continue
+
+        # Legacy single-line or block modify/delete
         if "deleted in" in line_clean and ("modified in" in line_clean or "changed" in line_clean):
             parts = line_clean.split()
             path = parts[-1] if parts else ""
@@ -52,37 +128,24 @@ def parse_merge_tree_conflicts(stdout: str) -> List[Tuple[ConflictCategory, str]
                 results.append((ConflictCategory.MODIFY_DELETE, path))
             continue
 
-        # 2. Add/Add conflicts
-        if "CONFLICT (add/add):" in line_clean:
-            match = re.search(r"Merge conflict in\s+([^\s]+)", line_clean) or re.search(
-                r"CONFLICT \(add/add\):\s*([^\s]+)", line_clean
-            )
-            file_path = match.group(1).strip() if match else ""
-            if file_path:
-                results.append((ConflictCategory.ADD_ADD, file_path))
-            continue
-        if "added in both" in line_clean:
-            # Look ahead for file name
-            for next_line in lines[idx + 1 : idx + 4]:
-                parts = next_line.strip().split()
-                if len(parts) >= 3 and parts[0] in ("our", "their", "base"):
-                    results.append((ConflictCategory.ADD_ADD, parts[-1]))
-                    break
+        if line_clean.startswith("deleted in"):
+            path = _extract_legacy_stage_path(lines, idx)
+            if path:
+                results.append((ConflictCategory.MODIFY_DELETE, path))
             continue
 
-        # 3. Content conflicts
-        if "CONFLICT (content):" in line_clean:
-            match = re.search(r"Merge conflict in\s+([^\s]+)", line_clean)
-            file_path = match.group(1).strip() if match else ""
-            if file_path:
-                results.append((ConflictCategory.CONTENT, file_path))
+        # Legacy add/add block
+        if "added in both" in line_clean:
+            path = _extract_legacy_stage_path(lines, idx)
+            if path:
+                results.append((ConflictCategory.ADD_ADD, path))
             continue
+
+        # Legacy content block
         if "changed in both" in line_clean:
-            for next_line in lines[idx + 1 : idx + 4]:
-                parts = next_line.strip().split()
-                if len(parts) >= 3 and parts[0] in ("our", "their", "base"):
-                    results.append((ConflictCategory.CONTENT, parts[-1]))
-                    break
+            path = _extract_legacy_stage_path(lines, idx)
+            if path:
+                results.append((ConflictCategory.CONTENT, path))
             continue
 
     return results
@@ -102,6 +165,8 @@ def classify_pair_conflict(
                 return ConflictCategory.MODIFY_DELETE
             if ConflictCategory.ADD_ADD in categories:
                 return ConflictCategory.ADD_ADD
+            if ConflictCategory.RENAME_OTHER in categories:
+                return ConflictCategory.RENAME_OTHER
             if ConflictCategory.CONTENT in categories:
                 return ConflictCategory.CONTENT
 
@@ -153,6 +218,7 @@ def compute_taxonomy_metrics(
         ConflictCategory.CONTENT.value,
         ConflictCategory.MODIFY_DELETE.value,
         ConflictCategory.ADD_ADD.value,
+        ConflictCategory.RENAME_OTHER.value,
     ]
 
     breakdown: Dict[str, Dict[str, float]] = {}

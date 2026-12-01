@@ -18,7 +18,10 @@ ENV/
 # Data and logs
 data/raw/
 data/interim/
+data/processed/
+data/splits/*.parquet
 *.parquet
+*.jsonl
 *.log
 
 # Distribution / packaging

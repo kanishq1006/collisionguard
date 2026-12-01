@@ -99,3 +99,55 @@ def test_invalid_revision_handling(synthetic_git_repo):
     result = evaluate_merge_tree(repo, synthetic_git_repo["sha_a"], bad_sha)
     assert result.is_valid is False
     assert result.label == -1
+    assert result.drop_reason == "missing_refs"
+
+
+def test_merge_tree_taxonomy_types_and_manifest_flag(tmp_path: Path):
+    """Verify CONTENT, MODIFY_DELETE, ADD_ADD, RENAME_OTHER, and manifest tagging in git merge-tree."""
+    repo_dir = tmp_path / "taxonomy_repo"
+    repo_dir.mkdir()
+
+    _run_git(repo_dir, "init")
+    _run_git(repo_dir, "config", "user.name", "TestUser")
+    _run_git(repo_dir, "config", "user.email", "test@test.local")
+    _run_git(repo_dir, "branch", "-M", "main")
+
+    (repo_dir / "package.json").write_text('{"name": "app", "version": "1.0.0"}\n', encoding="utf-8")
+    (repo_dir / "obsolete.py").write_text("OLD = True\n", encoding="utf-8")
+    (repo_dir / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    _run_git(repo_dir, "add", ".")
+    _run_git(repo_dir, "commit", "-m", "Base commit")
+
+    # Branch 1: edits package.json (CONTENT), edits obsolete.py (MODIFY_DELETE), adds new_file.py (ADD_ADD), renames module.py (RENAME_OTHER)
+    _run_git(repo_dir, "checkout", "-b", "branch-1")
+    (repo_dir / "package.json").write_text('{"name": "app", "version": "1.1.0"}\n', encoding="utf-8")
+    (repo_dir / "obsolete.py").write_text("OLD = False\n", encoding="utf-8")
+    (repo_dir / "new_file.py").write_text("A = 1\n", encoding="utf-8")
+    _run_git(repo_dir, "mv", "module.py", "module_renamed.py")
+    _run_git(repo_dir, "add", ".")
+    _run_git(repo_dir, "commit", "-m", "Branch 1 changes")
+    sha_1 = _run_git(repo_dir, "rev-parse", "HEAD")
+
+    # Branch 2: edits package.json, deletes obsolete.py, adds new_file.py, deletes module.py
+    _run_git(repo_dir, "checkout", "main")
+    _run_git(repo_dir, "checkout", "-b", "branch-2")
+    (repo_dir / "package.json").write_text('{"name": "app", "version": "2.0.0"}\n', encoding="utf-8")
+    _run_git(repo_dir, "rm", "obsolete.py")
+    (repo_dir / "new_file.py").write_text("B = 2\n", encoding="utf-8")
+    _run_git(repo_dir, "rm", "module.py")
+    _run_git(repo_dir, "add", ".")
+    _run_git(repo_dir, "commit", "-m", "Branch 2 changes")
+    sha_2 = _run_git(repo_dir, "rev-parse", "HEAD")
+
+    result = evaluate_merge_tree(repo_dir, sha_1, sha_2)
+    assert result.is_valid is True
+    assert result.label == 1
+    assert result.has_manifest_conflict is True
+    assert result.drop_reason is None
+    assert "package.json" in result.conflicting_files
+    assert "obsolete.py" in result.conflicting_files
+    assert "new_file.py" in result.conflicting_files
+    assert "content" in result.conflict_types
+    assert "modify_delete" in result.conflict_types
+    assert "add_add" in result.conflict_types
+    assert "rename_other" in result.conflict_types
