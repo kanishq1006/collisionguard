@@ -39,12 +39,12 @@ logger = logging.getLogger("plot_results")
 
 plt.rcParams.update(
     {
-        "font.size": 10,
-        "axes.titlesize": 11,
-        "axes.labelsize": 10,
-        "legend.fontsize": 8.5,
-        "xtick.labelsize": 9,
-        "ytick.labelsize": 9,
+        "font.size": 11,
+        "axes.titlesize": 12.5,
+        "axes.labelsize": 11,
+        "legend.fontsize": 9.2,
+        "xtick.labelsize": 10,
+        "ytick.labelsize": 10,
         "figure.dpi": 150,
     }
 )
@@ -173,9 +173,10 @@ def plot_pareto_tradeoff(outputs_dir: Path, figures_dir: Path, dpi: int = 300) -
         ax.annotate(
             f"tau=0.20\n({ox2:.2f}h, {oy2:.1f}%)",
             xy=(ox2, oy2),
-            xytext=(-78, 14),
+            xytext=(24, -14),
             textcoords="offset points",
-            fontsize=8.0,
+            ha="left",
+            fontsize=8.5,
             bbox={"boxstyle": "round,pad=0.2", "fc": "white", "ec": "#dd6b20", "alpha": 0.9},
             arrowprops={"arrowstyle": "->", "color": "#dd6b20", "lw": 0.9},
         )
@@ -247,9 +248,15 @@ def plot_calibration_reliability(outputs_dir: Path, figures_dir: Path, dpi: int 
         logger.warning("Skipping fig_calibration_reliability: empty or missing label in %s", oof_path)
         return False
 
-    # Prefer validation OOF rows when holdout rows are also appended.
-    if "split" in df.columns and (df["split"] == "oof").any():
-        df_plot = df[df["split"] == "oof"].copy()
+    # Strictly filter to train_dev OOF rows (matching outputs/pipeline_results.json)
+    if "split" in df.columns:
+        oof_mask = df["split"].isin(["oof", "train_dev_oof"])
+        if oof_mask.any():
+            df_plot = df[oof_mask].copy()
+        elif (df["split"] != "holdout_test").any():
+            df_plot = df[df["split"] != "holdout_test"].copy()
+        else:
+            df_plot = df.copy()
     else:
         df_plot = df.copy()
 
@@ -258,7 +265,7 @@ def plot_calibration_reliability(outputs_dir: Path, figures_dir: Path, dpi: int 
         logger.warning("Skipping fig_calibration_reliability: single-class labels in %s", oof_path)
         return False
 
-    fig, axes = plt.subplots(1, 2, figsize=(11.2, 4.5))
+    fig, axes = plt.subplots(1, 2, figsize=(11.4, 4.7))
 
     # Panel A: Reliability Diagram
     ax_rel = axes[0]
@@ -272,7 +279,7 @@ def plot_calibration_reliability(outputs_dir: Path, figures_dir: Path, dpi: int 
             probs = np.clip(df_plot[col].to_numpy(dtype=float), 0.0, 1.0)
             ece, _, _ = compute_expected_calibration_error(y_true, probs, n_bins=10)
             bx, by = _reliability_bins(y_true, probs, n_bins=10)
-            ax_rel.plot(bx, by, color=color, marker=marker, linewidth=2.0, markersize=5, label=f"{label} (ECE={ece:.3f})")
+            ax_rel.plot(bx, by, color=color, marker=marker, linewidth=2.1, markersize=5.5, label=f"{label} (ECE={ece:.4f})")
             has_rel = True
 
     if not has_rel:
@@ -280,18 +287,18 @@ def plot_calibration_reliability(outputs_dir: Path, figures_dir: Path, dpi: int 
         logger.warning("Skipping fig_calibration_reliability: no prob_raw/prob_cal columns in %s", oof_path)
         return False
 
-    ax_rel.set_xlabel("Mean Predicted Conflict Probability")
-    ax_rel.set_ylabel("Empirical Conflict Frequency")
-    ax_rel.set_title("OOF Reliability Diagram")
+    ax_rel.set_xlabel("Mean Predicted Conflict Probability", fontsize=11.5)
+    ax_rel.set_ylabel("Empirical Conflict Frequency", fontsize=11.5)
+    ax_rel.set_title("OOF Reliability Diagram", fontsize=13)
     ax_rel.set_xlim(-0.02, 1.02)
     ax_rel.set_ylim(-0.02, 1.02)
     ax_rel.grid(True, linestyle=":", alpha=0.55)
-    ax_rel.legend(loc="upper left", frameon=True)
+    ax_rel.legend(loc="upper left", frameon=True, fontsize=9.2)
 
     # Panel B: Precision-Recall Curve
     ax_pr = axes[1]
     base_rate = float(np.mean(y_true))
-    ax_pr.axhline(base_rate, linestyle="--", color="#a0aec0", linewidth=1.2, label=f"No-Skill Base Rate ({base_rate:.3f})")
+    ax_pr.axhline(base_rate, linestyle="--", color="#a0aec0", linewidth=1.3, label=f"No-Skill Base Rate ({base_rate:.4f})")
     pr_candidates = [
         ("prob_cal", "CollisionGuard (Cal.)", "#2b6cb0", "-"),
         ("prob_logreg", "Logistic Regression", "#38a169", "-."),
@@ -303,15 +310,15 @@ def plot_calibration_reliability(outputs_dir: Path, figures_dir: Path, dpi: int 
             probs = np.clip(df_plot[col].to_numpy(dtype=float), 0.0, 1.0)
             prec, rec, _ = precision_recall_curve(y_true, probs)
             ap = average_precision_score(y_true, probs)
-            ax_pr.plot(rec, prec, color=color, linestyle=ls, linewidth=1.9, label=f"{label} (PR-AUC={ap:.3f})")
+            ax_pr.plot(rec, prec, color=color, linestyle=ls, linewidth=2.0, label=f"{label} (PR-AUC={ap:.4f})")
 
-    ax_pr.set_xlabel("Recall")
-    ax_pr.set_ylabel("Precision")
-    ax_pr.set_title("OOF Precision-Recall Trade-off")
+    ax_pr.set_xlabel("Recall", fontsize=11.5)
+    ax_pr.set_ylabel("Precision", fontsize=11.5)
+    ax_pr.set_title("OOF Precision-Recall Trade-off", fontsize=13)
     ax_pr.set_xlim(-0.02, 1.02)
     ax_pr.set_ylim(-0.02, 1.05)
     ax_pr.grid(True, linestyle=":", alpha=0.55)
-    ax_pr.legend(loc="lower left", frameon=True)
+    ax_pr.legend(loc="upper right", frameon=True, fontsize=9.2)
 
     fig.tight_layout()
     pdf_p, _ = _save_figure(fig, figures_dir, "fig_calibration_reliability", dpi=dpi)
@@ -385,13 +392,13 @@ def plot_evaluation_benchmarks(outputs_dir: Path, figures_dir: Path, dpi: int = 
         ]
         ax.barh(y_pos, ordered_pts, xerr=ordered_err, color=bar_colors, alpha=0.88, capsize=3.5, ecolor="#1a202c")
         ax.set_yticks(y_pos)
-        ax.set_yticklabels(ordered_names)
+        ax.set_yticklabels(ordered_names, fontsize=10.5)
         ax.set_xlim(0.0, min(1.08, max(1.0, float(np.max(ordered_pts + hi[order])) + 0.08)))
-        ax.set_xlabel("Score")
-        ax.set_title(title)
+        ax.set_xlabel("Score", fontsize=11.5)
+        ax.set_title(title, fontsize=12.5)
         ax.grid(True, axis="x", linestyle=":", alpha=0.55)
         for idx, val in enumerate(ordered_pts):
-            ax.text(val + float(ordered_err[1, idx]) + 0.012, idx, f"{val:.3f}", va="center", fontsize=8.5)
+            ax.text(val + float(ordered_err[1, idx]) + 0.012, idx, f"{val:.3f}", va="center", fontsize=9.5)
 
     # Annotate transfer score in suptitle if transfer_same_to_cross.json is available.
     transfer_data = _load_json(outputs_dir / "transfer_same_to_cross.json")
@@ -401,7 +408,7 @@ def plot_evaluation_benchmarks(outputs_dir: Path, figures_dir: Path, dpi: int = 
         if "pr_auc" in cg_cal:
             subtitle = f" | Same->Cross Transfer PR-AUC={cg_cal['pr_auc']['point']:.3f}"
 
-    fig.suptitle(f"CollisionGuard Evaluation Benchmarks{subtitle}", fontsize=12, y=1.02)
+    fig.suptitle(f"CollisionGuard Evaluation Benchmarks{subtitle}", fontsize=13, y=1.02)
     fig.tight_layout()
     pdf_p, _ = _save_figure(fig, figures_dir, "fig_evaluation_benchmarks", dpi=dpi)
     logger.info("Generated %s (+ .png)", pdf_p)
