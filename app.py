@@ -785,6 +785,7 @@ def _render_header_strip(artifacts: Dict[str, Any]) -> None:
 def _init_sandbox_state(default_repo: str) -> None:
     p1 = SANDBOX_PRESETS[1]
     defaults = {
+        "active_preset": "preset_1",
         "sb_repo": default_repo,
         "sb_agent_a": p1["agent_a"],
         "sb_title_a": p1["title_a"],
@@ -802,6 +803,7 @@ def _init_sandbox_state(default_repo: str) -> None:
 
 def _apply_sandbox_preset(preset_id: int, target_repo: str) -> None:
     preset = SANDBOX_PRESETS[preset_id]
+    st.session_state["active_preset"] = f"preset_{preset_id}"
     st.session_state["sb_repo"] = target_repo
     st.session_state["sb_agent_a"] = preset["agent_a"]
     st.session_state["sb_title_a"] = preset["title_a"]
@@ -811,6 +813,15 @@ def _apply_sandbox_preset(preset_id: int, target_repo: str) -> None:
     st.session_state["sb_body_b"] = preset["body_b"]
     st.session_state["sb_overlap"] = preset["overlap_hours"]
     st.session_state["sb_tau"] = preset["tau"]
+    st.session_state["sb_trigger_run"] = True
+
+
+def _clear_active_preset() -> None:
+    st.session_state["active_preset"] = None
+
+
+def _on_sandbox_repo_change() -> None:
+    st.session_state["active_preset"] = None
     st.session_state["sb_trigger_run"] = True
 
 
@@ -842,6 +853,7 @@ def _render_sandbox_tab() -> None:
     if st.session_state["sb_repo"] not in repo_map:
         st.session_state["sb_repo"] = default_repo
 
+    active_preset = st.session_state.get("active_preset")
     b1, b2 = st.columns(2)
     b1.button(
         SANDBOX_PRESETS[1]["name"],
@@ -849,7 +861,7 @@ def _render_sandbox_tab() -> None:
         args=(1, default_repo),
         key="sb_preset1_btn",
         width="stretch",
-        type="primary",
+        type="primary" if active_preset == "preset_1" else "secondary",
     )
     b2.button(
         SANDBOX_PRESETS[2]["name"],
@@ -857,13 +869,14 @@ def _render_sandbox_tab() -> None:
         args=(2, default_repo),
         key="sb_preset2_btn",
         width="stretch",
+        type="primary" if active_preset == "preset_2" else "secondary",
     )
 
     selected_repo = st.selectbox(
         "Unseen Holdout Repository Snapshot (50 to 5,000 pre-t0 files)",
         options=repo_names,
         key="sb_repo",
-        on_change=_trigger_sandbox_run,
+        on_change=_on_sandbox_repo_change,
         format_func=lambda rn: f"{rn} ({repo_map[rn]['n_files']} files, {repo_map[rn]['n_commits']} commits)",
     )
     repo_meta = repo_map[selected_repo]
@@ -877,14 +890,14 @@ def _render_sandbox_tab() -> None:
     col_a, col_b = st.columns(2)
     with col_a:
         st.subheader("Task A (Active Concurrent Task)")
-        st.selectbox("Coding Agent (Task A)", options=SANDBOX_AGENTS, key="sb_agent_a")
-        st.text_area("Issue Title (Task A)", height=68, key="sb_title_a")
-        st.text_area("Issue Description (Task A)", height=105, key="sb_body_a")
+        st.selectbox("Coding Agent (Task A)", options=SANDBOX_AGENTS, key="sb_agent_a", on_change=_clear_active_preset)
+        st.text_area("Issue Title (Task A)", height=68, key="sb_title_a", on_change=_clear_active_preset)
+        st.text_area("Issue Description (Task A)", height=105, key="sb_body_a", on_change=_clear_active_preset)
     with col_b:
         st.subheader("Task B (Incoming Task at Dispatch Gate)")
-        st.selectbox("Coding Agent (Task B)", options=SANDBOX_AGENTS, key="sb_agent_b")
-        st.text_area("Issue Title (Task B)", height=68, key="sb_title_b")
-        st.text_area("Issue Description (Task B)", height=105, key="sb_body_b")
+        st.selectbox("Coding Agent (Task B)", options=SANDBOX_AGENTS, key="sb_agent_b", on_change=_clear_active_preset)
+        st.text_area("Issue Title (Task B)", height=68, key="sb_title_b", on_change=_clear_active_preset)
+        st.text_area("Issue Description (Task B)", height=105, key="sb_body_b", on_change=_clear_active_preset)
 
     s1, s2, s3 = st.columns([1.2, 1.2, 1.0])
     with s1:
@@ -895,6 +908,7 @@ def _render_sandbox_tab() -> None:
             step=0.5,
             format="%.1f",
             key="sb_overlap",
+            on_change=_clear_active_preset,
         )
     with s2:
         tau = st.slider(
@@ -904,6 +918,7 @@ def _render_sandbox_tab() -> None:
             step=0.05,
             format="%.2f",
             key="sb_tau",
+            on_change=_clear_active_preset,
         )
     with s3:
         st.write("")
@@ -1333,25 +1348,31 @@ def _render_simpy_scheduler_tab(artifacts: Dict[str, Any]) -> None:
         f"{int(meta['n_random_baseline_seeds'])}-seed random baseline)."
     )
 
+    cur_sim_tau = round(float(st.session_state["sim_tau"]), 2)
     p1, p2, p3 = st.columns(3)
     p1.button(
         "Naive Cutoff (tau = 0.50)",
         on_click=_set_tau,
         args=(0.50,),
+        key="sim_tau_btn_050",
         width="stretch",
+        type="primary" if abs(cur_sim_tau - 0.50) < 1e-6 else "secondary",
     )
     p2.button(
         "Balanced (tau = 0.20)",
         on_click=_set_tau,
         args=(0.20,),
+        key="sim_tau_btn_020",
         width="stretch",
+        type="primary" if abs(cur_sim_tau - 0.20) < 1e-6 else "secondary",
     )
     p3.button(
         "Practical Operating Point (tau = 0.15)",
         on_click=_set_tau,
         args=(0.15,),
+        key="sim_tau_btn_015",
         width="stretch",
-        type="primary",
+        type="primary" if abs(cur_sim_tau - 0.15) < 1e-6 else "secondary",
     )
 
     selected_tau = st.select_slider(
