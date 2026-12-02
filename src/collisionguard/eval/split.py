@@ -273,24 +273,42 @@ class RepositoryGroupKFold:
             yield train_idx, val_idx
 
 
+_SNAPSHOT_INDEX_CACHE: Dict[str, Dict[str, Dict[str, Any]]] = {}
+_TASK_STAGE1_FEAT_CACHE: Dict[Tuple[Any, ...], Tuple[List[List[float]], List[int], List[str], float]] = {}
+
+
 def load_repo_snapshots_index(snapshots_dir: Optional[str | Path]) -> Dict[str, Dict[str, Any]]:
     """Load pre-t0 repository snapshots indexed by repo_url and file path."""
-    index: Dict[str, Dict[str, Any]] = {}
     if not snapshots_dir:
-        return index
-    sdir = Path(snapshots_dir)
+        return {}
+    sdir = Path(snapshots_dir).resolve()
     if not sdir.exists():
-        return index
+        return {}
+    cache_key = str(sdir)
+    if cache_key in _SNAPSHOT_INDEX_CACHE:
+        return _SNAPSHOT_INDEX_CACHE[cache_key]
+
+    index: Dict[str, Dict[str, Any]] = {}
     for p in sorted(sdir.glob("*.json")):
         try:
             with open(p, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            # Pre-parse commit timestamps once for fast O(1) numeric < t_ref filtering
+            from collisionguard.localization.ranker import parse_utc_epoch
+
+            for c in data.get("commits") or []:
+                if "_ts_epoch" not in c and c.get("committed_at"):
+                    c["_ts_epoch"] = parse_utc_epoch(c["committed_at"])
             index[str(p)] = data
+            # Also store relative/input-form keys matching task_snapshot_map entries
+            rel_candidate = str(Path(snapshots_dir) / p.name)
+            index[rel_candidate] = data
             repo_url = str(data.get("repo_url") or "")
             if repo_url and repo_url not in index:
                 index[repo_url] = data
         except Exception as exc:
             logger.warning("Failed loading snapshot %s: %s", p, exc)
+    _SNAPSHOT_INDEX_CACHE[cache_key] = index
     return index
 
 
@@ -307,10 +325,16 @@ def _build_task_stage1_context(
     snap_key = (task_snapshot_map or {}).get(task.task_id) or task.repo_url
     snap = snapshot_index.get(snap_key) or snapshot_index.get(task.repo_url)
 
+    from collections import OrderedDict
+
     cache_key = f"{task.repo_url}::{snap.get('snapshot_ref', 'default') if snap else 'default'}"
     if cache_key not in retriever_cache:
         tree = (snap.get("file_tree") if snap and snap.get("file_tree") else None) or repo_file_trees.get(task.repo_url, [])
+        if len(retriever_cache) >= 16 and isinstance(retriever_cache, OrderedDict):
+            retriever_cache.popitem(last=False)
         retriever_cache[cache_key] = HybridRetriever(tree, encoder=encoder) if tree else None  # type: ignore[assignment]
+    elif isinstance(retriever_cache, OrderedDict):
+        retriever_cache.move_to_end(cache_key)
     retriever = retriever_cache[cache_key]
 
     cochange_miner: Optional[CochangePatternMiner] = None
@@ -318,15 +342,23 @@ def _build_task_stage1_context(
     repo_churn_14d = 0.0
 
     if snap and snap.get("commits"):
-        t_ref = pd.to_datetime(task.issue_created_at, utc=True)
-        pre_commits = [
-            c for c in snap["commits"]
-            if c.get("committed_at") and pd.to_datetime(c["committed_at"], utc=True) < t_ref
-        ]
-        history_stats, repo_churn_14d = compute_pre_t0_file_history_stats(pre_commits, t_ref)
+        from collisionguard.localization.ranker import parse_utc_epoch
+
+        t_ref_ep = parse_utc_epoch(task.issue_created_at)
+        if t_ref_ep is not None:
+            pre_commits = [
+                c for c in snap["commits"]
+                if (c.get("_ts_epoch") if c.get("_ts_epoch") is not None else parse_utc_epoch(c.get("committed_at"))) is not None
+                and (c.get("_ts_epoch") if c.get("_ts_epoch") is not None else parse_utc_epoch(c.get("committed_at"))) < t_ref_ep  # type: ignore[operator]
+            ]
+        else:
+            pre_commits = []
+        history_stats, repo_churn_14d = compute_pre_t0_file_history_stats(pre_commits, task.issue_created_at)
 
         m_key = f"{cache_key}::{len(pre_commits)}"
         if miner_cache is not None and m_key in miner_cache:
+            if isinstance(miner_cache, OrderedDict):
+                miner_cache.move_to_end(m_key)
             cochange_miner = miner_cache[m_key]
         elif pre_commits:
             commit_rows = [
@@ -340,6 +372,8 @@ def _build_task_stage1_context(
                 miner.fit(txs)
             cochange_miner = miner
             if miner_cache is not None:
+                if len(miner_cache) >= 32 and isinstance(miner_cache, OrderedDict):
+                    miner_cache.popitem(last=False)
                 miner_cache[m_key] = miner
 
     return retriever, cochange_miner, history_stats, repo_churn_14d
@@ -363,7 +397,37 @@ def _build_stage1_rows(
     row_slices_by_task: Dict[str, List[Tuple[int, int]]] = {}
     repo_churn_by_task: Dict[str, float] = {}
 
-    for task in tasks:
+    snap_dir_key = str(next(iter(snapshot_index.keys()), "")) if snapshot_index else ""
+    for task in sorted(tasks, key=lambda t: t.repo_url):
+        tree_override = repo_file_trees.get(task.repo_url) or []
+        t_sig = (
+            task.task_id,
+            task.repo_url,
+            retrieval_mode,
+            task.issue_title,
+            task.issue_body,
+            str(task.issue_created_at),
+            tuple(task.modified_files),
+            (task_snapshot_map or {}).get(task.task_id, ""),
+            snap_dir_key,
+            len(tree_override),
+            tree_override[0] if tree_override else "",
+            tree_override[-1] if tree_override else "",
+        )
+        cached = _TASK_STAGE1_FEAT_CACHE.get(t_sig)
+        if cached is not None:
+            t_feats, t_targets, cands, churn_14d = cached
+            repo_churn_by_task[task.task_id] = churn_14d
+            cand_paths_by_task[task.task_id] = cands
+            if cands:
+                start_idx = len(feature_rows)
+                feature_rows.extend(t_feats)
+                targets.extend(t_targets)
+                end_idx = len(feature_rows)
+                groups.append(len(cands))
+                row_slices_by_task.setdefault(task.task_id, []).append((start_idx, end_idx))
+            continue
+
         retriever, cochange_miner, history_stats, churn_14d = _build_task_stage1_context(
             task=task,
             repo_file_trees=repo_file_trees,
@@ -376,16 +440,21 @@ def _build_stage1_rows(
         repo_churn_by_task[task.task_id] = churn_14d
         if retriever is None or not retriever.file_paths:
             cand_paths_by_task[task.task_id] = []
+            if len(_TASK_STAGE1_FEAT_CACHE) < 10000:
+                _TASK_STAGE1_FEAT_CACHE[t_sig] = ([], [], [], churn_14d)
             continue
 
         retrieval_res = retriever.retrieve(task.issue_title, task.issue_body, retrieval_mode=retrieval_mode)
         cands = retrieval_res.candidate_files
         cand_paths_by_task[task.task_id] = cands
         if not cands:
+            if len(_TASK_STAGE1_FEAT_CACHE) < 10000:
+                _TASK_STAGE1_FEAT_CACHE[t_sig] = ([], [], [], churn_14d)
             continue
 
         modified_set = set(task.modified_files)
-        start_idx = len(feature_rows)
+        t_feats_list: List[List[float]] = []
+        t_targets_list: List[int] = []
         for cand_path in cands:
             feat = extract_candidate_features(
                 candidate_path=cand_path,
@@ -396,8 +465,14 @@ def _build_stage1_rows(
                 file_history_stats=history_stats,
                 task_created_at=task.issue_created_at,
             )
-            feature_rows.append(list(feat.features.values()))
-            targets.append(1 if cand_path in modified_set else 0)
+            t_feats_list.append(list(feat.features.values()))
+            t_targets_list.append(1 if cand_path in modified_set else 0)
+        if len(_TASK_STAGE1_FEAT_CACHE) < 10000:
+            _TASK_STAGE1_FEAT_CACHE[t_sig] = (t_feats_list, t_targets_list, cands, churn_14d)
+
+        start_idx = len(feature_rows)
+        feature_rows.extend(t_feats_list)
+        targets.extend(t_targets_list)
         end_idx = len(feature_rows)
         groups.append(len(cands))
         row_slices_by_task.setdefault(task.task_id, []).append((start_idx, end_idx))
@@ -416,10 +491,12 @@ def fit_stage1_and_predict_footprints(
     random_state: int = 42,
 ) -> Tuple[Dict[str, Dict[str, float]], Dict[str, List[str]], Dict[str, float]]:
     """Train Stage 1 FootprintRanker on `train_tasks` and predict footprints for `target_tasks`."""
+    from collections import OrderedDict
+
     enc = encoder or load_sentence_transformer("all-MiniLM-L6-v2")
     snap_index = load_repo_snapshots_index(snapshots_dir)
-    retriever_cache: Dict[str, HybridRetriever] = {}
-    miner_cache: Dict[str, CochangePatternMiner] = {}
+    retriever_cache: Dict[str, HybridRetriever] = OrderedDict()
+    miner_cache: Dict[str, CochangePatternMiner] = OrderedDict()
 
     tr_X, tr_y, tr_groups, _, _, _ = _build_stage1_rows(
         tasks=train_tasks,
@@ -508,10 +585,12 @@ def generate_out_of_fold_footprints(
     oof_ranked_lists: Dict[str, List[str]] = {}
     oof_churn_14d: Dict[str, float] = {}
 
+    from collections import OrderedDict
+
     enc = encoder or load_sentence_transformer("all-MiniLM-L6-v2")
     snap_index = load_repo_snapshots_index(snapshots_dir)
-    retriever_cache: Dict[str, HybridRetriever] = {}
-    miner_cache: Dict[str, CochangePatternMiner] = {}
+    retriever_cache: Dict[str, HybridRetriever] = OrderedDict()
+    miner_cache: Dict[str, CochangePatternMiner] = OrderedDict()
 
     for val_repos in splits:
         val_repo_set = set(val_repos)

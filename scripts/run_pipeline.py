@@ -287,6 +287,7 @@ def main() -> None:
     oof_preds: Dict[str, np.ndarray] = {m: np.zeros(n_pairs, dtype=float) for m in model_names}
     oof_X_stage2 = np.zeros((n_pairs, len(STAGE2_FEATURE_COLUMNS)), dtype=np.float32)
     oof_ranked_lists: Dict[str, List[str]] = {}
+    oof_churn_all: Dict[str, float] = {}
 
     cv = RepositoryGroupKFold(n_splits=min(args.n_splits, len(set(repos_all))), shuffle=True, random_state=args.seed)
 
@@ -319,6 +320,7 @@ def main() -> None:
             random_state=args.seed + fold_idx,
         )
         oof_ranked_lists.update(te_ranked)
+        oof_churn_all.update(te_churn)
 
         X_tr = build_stage2_matrix(tr_pairs, tr_fp, text_sims, tr_churn)
         X_te = build_stage2_matrix(te_pairs, te_fp, text_sims, te_churn)
@@ -418,16 +420,6 @@ def main() -> None:
         dev_unique_tasks = list({t.task_id: t for p in train_pairs_all for t in (p.task_a, p.task_b)}.values())
         hold_unique_tasks = list({t.task_id: t for p in hold_pairs for t in (p.task_a, p.task_b)}.values())
 
-        dev_fp, _, dev_churn = generate_out_of_fold_footprints(
-            dev_unique_tasks,
-            merged_trees,
-            n_splits=min(args.n_splits, max(2, len({t.repo_url for t in dev_unique_tasks}))),
-            random_state=args.seed,
-            snapshots_dir=args.snapshots_dir,
-            task_snapshot_map=merged_snap_map,
-            encoder=encoder,
-            return_details=True,
-        )
         hold_fp, hold_ranked, hold_churn = fit_stage1_and_predict_footprints(
             dev_unique_tasks,
             hold_unique_tasks,
@@ -438,7 +430,8 @@ def main() -> None:
             random_state=args.seed,
         )
 
-        X_dev = build_stage2_matrix(train_pairs_all, dev_fp, text_sims, dev_churn)
+        X_dev = oof_X_stage2
+        dev_churn = oof_churn_all
         X_hold = build_stage2_matrix(hold_pairs, hold_fp, hold_sims, hold_churn)
 
         hold_preds: Dict[str, np.ndarray] = {}

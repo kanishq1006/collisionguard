@@ -96,6 +96,7 @@ class CochangePatternMiner:
                 df_encoded,
                 min_support=effective_min_support,
                 use_colnames=True,
+                max_len=2,
             )
 
             if frequent_itemsets.empty:

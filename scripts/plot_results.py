@@ -132,25 +132,77 @@ def plot_pareto_tradeoff(outputs_dir: Path, figures_dir: Path, dpi: int = 300) -
             zorder=3,
         )
 
-    if op_tau is not None:
-        ox = float(op_tau.get("mean_delay_hours", 0.0))
-        oy = _pct(op_tau)
+    op_015 = next((p for p in sweep if abs(float(p.get("tau", -1.0)) - 0.15) < 1e-6), None)
+    op_020 = next((p for p in sweep if abs(float(p.get("tau", -1.0)) - 0.20) < 1e-6), None)
+
+    if op_015 is not None:
+        ox = float(op_015.get("mean_delay_hours", 0.0))
+        oy = _pct(op_015)
         ax.scatter(
             [ox],
             [oy],
             color="#e53e3e",
-            s=110,
+            s=130,
             marker="*",
             zorder=6,
-            label=f"Operating Point (tau={op_tau.get('tau', 0.5):.2f})",
+            label=f"Practical Operating Point (tau=0.15: {oy:.1f}% avoided, {ox:.2f}h)",
         )
         ax.annotate(
-            f"tau={op_tau.get('tau', 0.5):.2f}\n({ox:.2f}h, {oy:.1f}%)",
+            f"tau=0.15\n({ox:.2f}h, {oy:.1f}%)",
             xy=(ox, oy),
-            xytext=(8, -18),
+            xytext=(10, -18),
             textcoords="offset points",
             fontsize=8.5,
-            bbox={"boxstyle": "round,pad=0.2", "fc": "white", "ec": "#e53e3e", "alpha": 0.85},
+            fontweight="bold",
+            bbox={"boxstyle": "round,pad=0.25", "fc": "white", "ec": "#e53e3e", "alpha": 0.92},
+            arrowprops={"arrowstyle": "->", "color": "#e53e3e", "lw": 1.0},
+        )
+
+    if op_020 is not None:
+        ox2 = float(op_020.get("mean_delay_hours", 0.0))
+        oy2 = _pct(op_020)
+        ax.scatter(
+            [ox2],
+            [oy2],
+            color="#dd6b20",
+            s=75,
+            marker="^",
+            zorder=6,
+            label=f"Balanced Point (tau=0.20: {oy2:.1f}% avoided, {ox2:.2f}h)",
+        )
+        ax.annotate(
+            f"tau=0.20\n({ox2:.2f}h, {oy2:.1f}%)",
+            xy=(ox2, oy2),
+            xytext=(-78, 14),
+            textcoords="offset points",
+            fontsize=8.0,
+            bbox={"boxstyle": "round,pad=0.2", "fc": "white", "ec": "#dd6b20", "alpha": 0.9},
+            arrowprops={"arrowstyle": "->", "color": "#dd6b20", "lw": 0.9},
+        )
+
+    if op_tau is not None:
+        ox5 = float(op_tau.get("mean_delay_hours", 0.0))
+        oy5 = _pct(op_tau)
+        ax.scatter(
+            [ox5],
+            [oy5],
+            facecolors="none",
+            edgecolors="#4a5568",
+            linewidths=1.6,
+            s=70,
+            marker="o",
+            zorder=5,
+            label=f"Naive Cutoff (tau={op_tau.get('tau', 0.5):.2f}: {oy5:.1f}%, {ox5:.2f}h)",
+        )
+        ax.annotate(
+            f"tau=0.50 (naive)\n({ox5:.2f}h, {oy5:.1f}%)",
+            xy=(ox5, oy5),
+            xytext=(12, 10),
+            textcoords="offset points",
+            fontsize=7.8,
+            color="#4a5568",
+            bbox={"boxstyle": "round,pad=0.18", "fc": "white", "ec": "#a0aec0", "alpha": 0.85},
+            arrowprops={"arrowstyle": "->", "color": "#718096", "lw": 0.8},
         )
 
     ax.set_xlabel("Mean Queueing Delay per Task (hours)")

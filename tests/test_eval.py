@@ -145,9 +145,16 @@ def test_leakage_auditor_delta_checks():
     repo_file_trees = {"https://github.com/org/repo-audit": ["src/auth.py", "src/tokens.py", "README.md"]}
     hit_report = auditor.audit_retrieval_hit_rate([task], repo_file_trees, top_k=10)
 
+    assert hit_report["retrieval_mode"] == "unsupervised_rrf"
+    assert hit_report["k"] == 10
     assert "clean_hit_at_k" in hit_report
     assert "contaminated_hit_at_k" in hit_report
+    assert "hit_delta" in hit_report
+    assert "clean_recall_at_k" in hit_report
+    assert "contaminated_recall_at_k" in hit_report
+    assert "recall_delta" in hit_report
     assert hit_report["contaminated_hit_at_k"] >= hit_report["clean_hit_at_k"]
+    assert hit_report["contaminated_recall_at_k"] >= hit_report["clean_recall_at_k"]
 
 
 def _make_pair(idx: int, repo: str, t0_iso: str, label: int) -> ConcurrentTaskPair:

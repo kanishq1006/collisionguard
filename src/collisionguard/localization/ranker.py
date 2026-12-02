@@ -1,5 +1,5 @@
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 import logging
 import math
 from pathlib import Path
@@ -14,6 +14,40 @@ from collisionguard.localization.cochange import CochangePatternMiner, normalize
 from collisionguard.localization.retrieval import CandidateRetrievalResult, tokenize_path_and_text
 
 logger = logging.getLogger(__name__)
+
+
+def parse_utc_epoch(val: Any) -> Optional[float]:
+    """Fast ISO/Timestamp -> UTC epoch seconds parser avoiding repeated pandas overhead."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, pd.Timestamp):
+        ts = val.tz_localize("UTC") if val.tzinfo is None else val.tz_convert("UTC")
+        return float(ts.timestamp())
+    if isinstance(val, datetime):
+        dt = val.replace(tzinfo=timezone.utc) if val.tzinfo is None else val.astimezone(timezone.utc)
+        return float(dt.timestamp())
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        try:
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return float(dt.timestamp())
+        except Exception:
+            pass
+    try:
+        ts = pd.to_datetime(val, utc=True)
+        if pd.isna(ts):
+            return None
+        return float(ts.timestamp())
+    except Exception:
+        return None
 
 FEATURE_COLUMNS: List[str] = [
     "bm25_score",
@@ -41,19 +75,25 @@ def compute_pre_t0_file_history_stats(
     t0: datetime | pd.Timestamp,
 ) -> Tuple[Dict[str, Dict[str, Any]], float]:
     """Compute strictly pre-t0 file churn windows (30d, 90d, all-time) and repo 14d churn."""
-    t_ref = pd.to_datetime(t0, utc=True)
+    t_ref_epoch = parse_utc_epoch(t0)
+    if t_ref_epoch is None:
+        return {}, 0.0
     stats: Dict[str, Dict[str, Any]] = {}
     repo_churn_14d = 0.0
 
     for c in commits:
-        raw_ts = c.get("committed_at")
-        if not raw_ts:
-            continue
-        ts = pd.to_datetime(raw_ts, utc=True)
-        if ts >= t_ref:
+        ts_epoch = c.get("_ts_epoch")
+        if ts_epoch is None:
+            raw_ts = c.get("committed_at")
+            if not raw_ts:
+                continue
+            ts_epoch = parse_utc_epoch(raw_ts)
+            if ts_epoch is None:
+                continue
+        if ts_epoch >= t_ref_epoch:
             continue
 
-        delta_days = max(0.0, (t_ref - ts).total_seconds() / 86400.0)
+        delta_days = max(0.0, (t_ref_epoch - ts_epoch) / 86400.0)
         if delta_days <= 14.0:
             repo_churn_14d += 1.0
 
@@ -76,8 +116,8 @@ def compute_pre_t0_file_history_stats(
                 entry["churn_30d"] += 1.0
             if delta_days <= 90.0:
                 entry["churn_90d"] += 1.0
-            if entry["last_committed_at"] is None or ts > entry["last_committed_at"]:
-                entry["last_committed_at"] = ts
+            if entry["last_committed_at"] is None or ts_epoch > entry["last_committed_at"]:
+                entry["last_committed_at"] = ts_epoch
 
     return stats, repo_churn_14d
 
@@ -124,25 +164,42 @@ def extract_candidate_features(
     last_edit_time = stats.get("last_committed_at")
 
     if stats.get("commit_timestamps") and task_created_at and churn_30d == 0.0 and churn_90d == 0.0:
-        t_task = pd.to_datetime(task_created_at, utc=True)
-        for raw_ts in stats["commit_timestamps"]:
-            t_c = pd.to_datetime(raw_ts, utc=True)
-            if t_c < t_task:
-                d_days = (t_task - t_c).total_seconds() / 86400.0
-                if d_days <= 30.0:
-                    churn_30d += 1.0
-                if d_days <= 90.0:
-                    churn_90d += 1.0
+        t_task_ep = parse_utc_epoch(task_created_at)
+        if t_task_ep is not None:
+            for raw_ts in stats["commit_timestamps"]:
+                t_c_ep = parse_utc_epoch(raw_ts)
+                if t_c_ep is not None and t_c_ep < t_task_ep:
+                    d_days = (t_task_ep - t_c_ep) / 86400.0
+                    if d_days <= 30.0:
+                        churn_30d += 1.0
+                    if d_days <= 90.0:
+                        churn_90d += 1.0
 
     recency_days = 365.0
     recency_decay = 0.0
     if last_edit_time and task_created_at:
-        try:
-            t_task = pd.to_datetime(task_created_at, utc=True)
-            t_edit = pd.to_datetime(last_edit_time, utc=True)
-            delta = max(0.0, (t_task - t_edit).total_seconds() / 86400.0)
+        t_task_ep = parse_utc_epoch(task_created_at)
+        t_edit_ep = parse_utc_epoch(last_edit_time)
+        if t_task_ep is not None and t_edit_ep is not None:
+            delta = max(0.0, (t_task_ep - t_edit_ep) / 86400.0)
             recency_days = delta
             recency_decay = math.exp(-decay_lambda * delta)
+
+    # Cache per-retrieval-result lexical rankings and query tokens on the instance
+    cache_obj = getattr(retrieval_result, "_feature_prep_cache", None)
+    if cache_obj is None:
+        ranked_lex = sorted(
+            retrieval_result.bm25_scores.keys(),
+            key=lambda k: retrieval_result.bm25_scores[k],
+            reverse=True,
+        )
+        cache_obj = {
+            "top_5_lex": ranked_lex[:5],
+            "lex_rank_map": {p: float(i + 1) for i, p in enumerate(ranked_lex)},
+            "query_tokens": set(tokenize_path_and_text(f"{issue_title} {issue_body}")),
+        }
+        try:
+            object.__setattr__(retrieval_result, "_feature_prep_cache", cache_obj)
         except Exception:
             pass
 
@@ -150,13 +207,7 @@ def extract_candidate_features(
     fpgrowth_conf = 0.0
     fpgrowth_lift = 0.0
     if cochange_miner:
-        # Link candidate against top-5 lexical matches
-        top_5_lex = sorted(
-            retrieval_result.bm25_scores.keys(),
-            key=lambda k: retrieval_result.bm25_scores[k],
-            reverse=True,
-        )[:5]
-        fpgrowth_conf, fpgrowth_lift = cochange_miner.get_cochange_metrics(norm_path, top_5_lex)
+        fpgrowth_conf, fpgrowth_lift = cochange_miner.get_cochange_metrics(norm_path, cache_obj["top_5_lex"])
 
     # 5. String & Token properties
     ext = path_obj.suffix.lstrip(".")
@@ -164,16 +215,10 @@ def extract_candidate_features(
     path_len = float(len(norm_path))
 
     path_tokens = set(tokenize_path_and_text(norm_path))
-    query_tokens = set(tokenize_path_and_text(f"{issue_title} {issue_body}"))
-    overlap_count = float(len(path_tokens & query_tokens))
+    overlap_count = float(len(path_tokens & cache_obj["query_tokens"]))
 
     # 6. Lexical rank position (1-indexed, 0 if unranked)
-    ranked_lex = sorted(
-        retrieval_result.bm25_scores.keys(),
-        key=lambda k: retrieval_result.bm25_scores[k],
-        reverse=True,
-    )
-    lex_rank = float(ranked_lex.index(norm_path) + 1) if norm_path in ranked_lex else 0.0
+    lex_rank = cache_obj["lex_rank_map"].get(norm_path, 0.0)
 
     feature_dict: Dict[str, float] = {
         "bm25_score": bm25_score,

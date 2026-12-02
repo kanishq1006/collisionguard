@@ -57,10 +57,12 @@ class LeakageAuditor:
         tasks: List[TaskRecord],
         repo_file_trees: Dict[str, List[str]],
         top_k: int = 50,
-    ) -> Dict[str, float]:
-        """Compare Stage 1 retrieval recall (Hit@K) between clean issue text and post-execution contaminated text."""
-        clean_hits = []
-        contam_hits = []
+    ) -> Dict[str, Any]:
+        """Compare Stage 1 retrieval Hit@K and Recall@K between clean and contaminated text."""
+        clean_hits: List[float] = []
+        contam_hits: List[float] = []
+        clean_recalls: List[float] = []
+        contam_recalls: List[float] = []
         retrievers: Dict[str, HybridRetriever] = {}
 
         encoder = self._get_encoder()
@@ -75,26 +77,35 @@ class LeakageAuditor:
 
             true_mod_set = set(task.modified_files)
 
-            # 1. Clean pre-execution retrieval
+            # 1. Clean pre-execution unsupervised RRF retrieval
             clean_res = retriever.retrieve(task.issue_title, task.issue_body, max_candidates=top_k)
-            clean_overlap = len(set(clean_res.candidate_files) & true_mod_set)
-            clean_recall = clean_overlap / len(true_mod_set)
-            clean_hits.append(clean_recall)
+            clean_cands = set(clean_res.candidate_files[:top_k])
+            clean_overlap = len(clean_cands & true_mod_set)
+            clean_hits.append(1.0 if clean_overlap > 0 else 0.0)
+            clean_recalls.append(clean_overlap / len(true_mod_set))
 
-            # 2. Contaminated post-execution retrieval
+            # 2. Contaminated post-execution unsupervised RRF retrieval
             c_title, c_body = self.contaminate_task(task)
             contam_res = retriever.retrieve(c_title, c_body, max_candidates=top_k)
-            contam_overlap = len(set(contam_res.candidate_files) & true_mod_set)
-            contam_recall = contam_overlap / len(true_mod_set)
-            contam_hits.append(contam_recall)
+            contam_cands = set(contam_res.candidate_files[:top_k])
+            contam_overlap = len(contam_cands & true_mod_set)
+            contam_hits.append(1.0 if contam_overlap > 0 else 0.0)
+            contam_recalls.append(contam_overlap / len(true_mod_set))
 
-        clean_avg = float(np.mean(clean_hits)) if clean_hits else 0.0
-        contam_avg = float(np.mean(contam_hits)) if contam_hits else 0.0
+        clean_hit_avg = float(np.mean(clean_hits)) if clean_hits else 0.0
+        contam_hit_avg = float(np.mean(contam_hits)) if contam_hits else 0.0
+        clean_recall_avg = float(np.mean(clean_recalls)) if clean_recalls else 0.0
+        contam_recall_avg = float(np.mean(contam_recalls)) if contam_recalls else 0.0
 
         return {
-            "clean_hit_at_k": round(clean_avg, 4),
-            "contaminated_hit_at_k": round(contam_avg, 4),
-            "hit_at_k_delta": round(contam_avg - clean_avg, 4),
+            "retrieval_mode": "unsupervised_rrf",
+            "k": int(top_k),
+            "clean_hit_at_k": round(clean_hit_avg, 4),
+            "contaminated_hit_at_k": round(contam_hit_avg, 4),
+            "hit_delta": round(contam_hit_avg - clean_hit_avg, 4),
+            "clean_recall_at_k": round(clean_recall_avg, 4),
+            "contaminated_recall_at_k": round(contam_recall_avg, 4),
+            "recall_delta": round(contam_recall_avg - clean_recall_avg, 4),
         }
 
     def _evaluate_arm_oof(

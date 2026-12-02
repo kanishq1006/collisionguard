@@ -21,6 +21,15 @@ from collisionguard.localization.retrieval import load_sentence_transformer, tok
 
 logger = logging.getLogger(__name__)
 
+_SHARED_BASELINE_ENCODERS: Dict[str, Any] = {}
+_SHARED_BASELINE_BM25: Dict[Tuple[str, int, str, str], Tuple[Any, List[str]]] = {}
+
+
+def _get_shared_encoder(model_name: str) -> Any:
+    if model_name not in _SHARED_BASELINE_ENCODERS:
+        _SHARED_BASELINE_ENCODERS[model_name] = load_sentence_transformer(model_name)
+    return _SHARED_BASELINE_ENCODERS[model_name]
+
 
 def _get_pair_label(p: Any) -> int:
     """Extract binary conflict label supporting both label and is_conflict fields."""
@@ -82,7 +91,7 @@ class TextSimilarityBaseline(BaseConflictBaseline):
 
     def _get_embedder(self):
         if self._embedder is None:
-            self._embedder = load_sentence_transformer(self.model_name)
+            self._embedder = _get_shared_encoder(self.model_name)
         return self._embedder
 
     def _compute_cosine_similarities(self, pairs: List[ConcurrentTaskPair]) -> np.ndarray:
@@ -90,15 +99,26 @@ class TextSimilarityBaseline(BaseConflictBaseline):
             return np.empty((0, 1), dtype=float)
 
         embedder = self._get_embedder()
-        # Collect unique issue texts to embed efficiently
+        # Collect unique issue texts and batch-encode once
         text_cache: Dict[str, np.ndarray] = {}
+        missing_tasks: List[TaskRecord] = []
+        seen_ids: Set[str] = set()
         for p in pairs:
             for task in (p.task_a, p.task_b):
-                if task.task_id not in text_cache:
-                    full_text = f"{task.issue_title} {task.issue_body}".strip()
-                    emb = embedder.encode(full_text, convert_to_numpy=True)
-                    norm = np.linalg.norm(emb)
-                    text_cache[task.task_id] = emb / (norm + 1e-12)
+                if task.task_id not in seen_ids:
+                    seen_ids.add(task.task_id)
+                    missing_tasks.append(task)
+        if missing_tasks:
+            texts = [f"{t.issue_title} {t.issue_body}".strip() for t in missing_tasks]
+            embs = embedder.encode(
+                texts,
+                batch_size=256,
+                show_progress_bar=False,
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+            )
+            for t, emb in zip(missing_tasks, embs):
+                text_cache[t.task_id] = emb
 
         sims = []
         for p in pairs:
@@ -148,12 +168,19 @@ class BM25OverlapBaseline(BaseConflictBaseline):
         repo_files = self.repo_file_trees.get(task.repo_url, [])
         if not repo_files:
             return set()
-        corpus_tokens = [tokenize_path_and_text(p) for p in repo_files]
-        if not any(corpus_tokens):
-            return set()
-        from rank_bm25 import BM25Okapi
+        bm25_key = (task.repo_url, len(repo_files), repo_files[0], repo_files[-1])
+        cached = _SHARED_BASELINE_BM25.get(bm25_key)
+        if cached is None:
+            corpus_tokens = [tokenize_path_and_text(p) for p in repo_files]
+            if not any(corpus_tokens):
+                return set()
+            from rank_bm25 import BM25Okapi
 
-        bm25 = BM25Okapi(corpus_tokens)
+            bm25 = BM25Okapi(corpus_tokens)
+            if len(_SHARED_BASELINE_BM25) < 512:
+                _SHARED_BASELINE_BM25[bm25_key] = (bm25, repo_files)
+        else:
+            bm25, repo_files = cached
         query_text = f"{task.issue_title} {task.issue_body}".strip()
         query_tokens = tokenize_path_and_text(query_text)
         if not query_tokens:
@@ -363,7 +390,7 @@ class SingleStageNoFootprintBaseline(BaseConflictBaseline):
 
     def _get_embedder(self):
         if self._embedder is None:
-            self._embedder = load_sentence_transformer(self.model_name)
+            self._embedder = _get_shared_encoder(self.model_name)
         return self._embedder
 
     def _encode_tasks(self, pairs: List[ConcurrentTaskPair]) -> Tuple[np.ndarray, np.ndarray]:
@@ -442,8 +469,14 @@ class OwhadiKareshkPostExecBaseline(BaseConflictBaseline):
     def __init__(self, n_estimators: int = 100, random_state: int = 42):
         self.n_estimators = n_estimators
         self.random_state = random_state
-        self.clf: Optional[lgb.LGBMClassifier] = None
+        self.pipeline = Pipeline(
+            [
+                ("scaler", StandardScaler()),
+                ("clf", LogisticRegression(C=0.5, max_iter=1000, random_state=random_state)),
+            ]
+        )
         self.is_fitted = False
+        self._const_prob = 0.5
 
     def _extract_post_exec_features(self, pairs: List[ConcurrentTaskPair]) -> np.ndarray:
         rows = []
@@ -473,23 +506,18 @@ class OwhadiKareshkPostExecBaseline(BaseConflictBaseline):
         if y is None:
             y = np.array([_get_pair_label(p) for p in pairs])
         X = self._extract_post_exec_features(pairs)
-        self.clf = lgb.LGBMClassifier(
-            objective="binary",
-            n_estimators=self.n_estimators,
-            learning_rate=0.05,
-            num_leaves=15,
-            min_child_samples=5,
-            random_state=self.random_state,
-            verbose=-1,
-        )
-        self.clf.fit(X, y)
-        self.is_fitted = True
+        if len(np.unique(y)) > 1:
+            self.pipeline.fit(X, y)
+            self.is_fitted = True
+        else:
+            self._const_prob = float(np.mean(y)) if len(y) > 0 else 0.5
+            self.is_fitted = False
         return self
 
     def predict_proba(self, pairs: List[ConcurrentTaskPair]) -> np.ndarray:
         if not pairs:
             return np.empty(0, dtype=float)
-        if not self.is_fitted or self.clf is None:
-            raise RuntimeError("OwhadiKareshkPostExecBaseline must be fitted before predict_proba.")
         X = self._extract_post_exec_features(pairs)
-        return self.clf.predict_proba(X)[:, 1]
+        if not self.is_fitted:
+            return np.full(len(X), self._const_prob, dtype=float)
+        return self.pipeline.predict_proba(X)[:, 1]

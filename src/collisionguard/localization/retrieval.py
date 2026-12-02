@@ -1,6 +1,8 @@
 from dataclasses import dataclass, field
+import json
 import logging
 import os
+from pathlib import Path
 import re
 from typing import Dict, List, Optional, Set, Tuple
 
@@ -9,6 +11,29 @@ from rank_bm25 import BM25Okapi
 from sentence_transformers import SentenceTransformer
 
 logger = logging.getLogger(__name__)
+
+_PATH_EMB_STORE: Optional[Tuple[Dict[str, int], np.ndarray]] = None
+
+
+def _get_precomputed_path_emb_store() -> Optional[Tuple[Dict[str, int], np.ndarray]]:
+    """Lazy-load optional mmap-backed path embedding store when COLLISIONGUARD_EMB_CACHE_DIR is set."""
+    global _PATH_EMB_STORE
+    if _PATH_EMB_STORE is not None:
+        return _PATH_EMB_STORE
+    cache_dir_env = os.environ.get("COLLISIONGUARD_EMB_CACHE_DIR", "").strip()
+    if not cache_dir_env:
+        return None
+    cache_dir = Path(cache_dir_env)
+    idx_path = cache_dir / "paths_index.json"
+    emb_path = cache_dir / "embeddings_f16.npy"
+    if not idx_path.exists() or not emb_path.exists():
+        return None
+    with open(idx_path, "r", encoding="utf-8") as f:
+        path_to_idx: Dict[str, int] = json.load(f)
+    emb_mmap = np.load(emb_path, mmap_mode="r")
+    _PATH_EMB_STORE = (path_to_idx, emb_mmap)
+    logger.info("Loaded mmap path embedding store (%d paths) from %s", len(path_to_idx), cache_dir)
+    return _PATH_EMB_STORE
 
 
 def load_sentence_transformer(model_name: str = "all-MiniLM-L6-v2") -> SentenceTransformer:
@@ -67,21 +92,49 @@ class HybridRetriever:
         if self.corpus_tokens and any(len(t) > 0 for t in self.corpus_tokens):
             self.bm25 = BM25Okapi(self.corpus_tokens)
 
-        # 2. Dense semantic indexing
+        # 2. Dense semantic indexing (with optional mmap lookup + float16 compact storage)
         self.encoder = encoder or load_sentence_transformer(model_name)
         if self.file_paths:
-            docs_to_embed = [
-                f"{p} {self.file_summaries.get(p, '')}".strip()
-                for p in self.file_paths
-            ]
-            self.file_embeddings = self.encoder.encode(
-                docs_to_embed,
-                show_progress_bar=False,
-                convert_to_numpy=True,
-                normalize_embeddings=True,
-            )
+            store = _get_precomputed_path_emb_store() if not self.file_summaries else None
+            if store is not None:
+                path_to_idx, emb_mmap = store
+                n_paths = len(self.file_paths)
+                dim = int(emb_mmap.shape[1])
+                mat = np.empty((n_paths, dim), dtype=np.float16)
+                missing_pos: List[int] = []
+                missing_docs: List[str] = []
+                for pos, p in enumerate(self.file_paths):
+                    row_i = path_to_idx.get(p)
+                    if row_i is not None:
+                        mat[pos] = emb_mmap[row_i]
+                    else:
+                        missing_pos.append(pos)
+                        missing_docs.append(p)
+                if missing_docs:
+                    miss_emb = self.encoder.encode(
+                        missing_docs,
+                        batch_size=512,
+                        show_progress_bar=False,
+                        convert_to_numpy=True,
+                        normalize_embeddings=True,
+                    ).astype(np.float16)
+                    for k_i, pos in enumerate(missing_pos):
+                        mat[pos] = miss_emb[k_i]
+                self.file_embeddings = mat
+            else:
+                docs_to_embed = [
+                    f"{p} {self.file_summaries.get(p, '')}".strip()
+                    for p in self.file_paths
+                ]
+                self.file_embeddings = self.encoder.encode(
+                    docs_to_embed,
+                    batch_size=512,
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                    normalize_embeddings=True,
+                ).astype(np.float16)
         else:
-            self.file_embeddings = np.empty((0, 384), dtype=np.float32)
+            self.file_embeddings = np.empty((0, 384), dtype=np.float16)
 
     def retrieve(
         self,
@@ -116,18 +169,29 @@ class HybridRetriever:
                 bm25_scores_dict[path] = score
                 top_lexical_files.append(path)
 
-        # Dense semantic scoring
+        # Dense semantic scoring (with query-embedding reuse cache on encoder)
         dense_sims_dict: Dict[str, float] = {}
         top_semantic_files: List[str] = []
         if mode in ("hybrid", "dense") and len(self.file_paths) > 0 and query_text:
-            query_emb = self.encoder.encode(
-                [query_text],
-                show_progress_bar=False,
-                convert_to_numpy=True,
-                normalize_embeddings=True,
-            )[0]
+            q_cache = getattr(self.encoder, "_cg_query_emb_cache", None)
+            if q_cache is None:
+                q_cache = {}
+                try:
+                    setattr(self.encoder, "_cg_query_emb_cache", q_cache)
+                except Exception:
+                    pass
+            query_emb = q_cache.get(query_text)
+            if query_emb is None:
+                query_emb = self.encoder.encode(
+                    [query_text],
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                    normalize_embeddings=True,
+                )[0].astype(np.float32)
+                if len(q_cache) < 20000:
+                    q_cache[query_text] = query_emb
             # Cosine similarity is dot product of normalized vectors
-            sims = np.dot(self.file_embeddings, query_emb)
+            sims = np.dot(self.file_embeddings.astype(np.float32), query_emb.astype(np.float32))
             ranked_semantic_indices = np.argsort(sims)[::-1]
             k_sem = min(top_k_semantic, len(self.file_paths))
             for idx in ranked_semantic_indices[:k_sem]:
