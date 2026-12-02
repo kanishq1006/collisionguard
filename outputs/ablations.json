@@ -1,0 +1,194 @@
+{
+  "source": "data/splits/train_dev.parquet",
+  "n_pairs": 1538,
+  "n_tasks": 1639,
+  "path_masking_ablation": {
+    "explicit_path_rate": 0.7797,
+    "unmasked": {
+      "stage1": {
+        "hit_at_10": 0.532,
+        "hit_at_50": 0.6139,
+        "recall_at_10": 0.2074,
+        "map": 0.1469,
+        "mrr": 0.348
+      },
+      "stage2": {
+        "raw": {
+          "roc_auc": 0.5719,
+          "pr_auc": 0.2248,
+          "ece": 0.1155,
+          "brier_score": 0.1699,
+          "recall_at_p50": 0.0
+        },
+        "calibrated": {
+          "roc_auc": 0.5409,
+          "pr_auc": 0.1933,
+          "ece": 0.022,
+          "brier_score": 0.1518,
+          "recall_at_p50": 0.0
+        }
+      }
+    },
+    "masked": {
+      "stage1": {
+        "hit_at_10": 0.4637,
+        "hit_at_50": 0.572,
+        "recall_at_10": 0.1708,
+        "map": 0.1052,
+        "mrr": 0.2677
+      },
+      "stage2": {
+        "raw": {
+          "roc_auc": 0.5978,
+          "pr_auc": 0.2563,
+          "ece": 0.1011,
+          "brier_score": 0.1645,
+          "recall_at_p50": 0.0451
+        },
+        "calibrated": {
+          "roc_auc": 0.5338,
+          "pr_auc": 0.2011,
+          "ece": 0.0143,
+          "brier_score": 0.1528,
+          "recall_at_p50": 0.0
+        }
+      }
+    }
+  },
+  "retrieval_source_ablation": {
+    "bm25_only": {
+      "stage1": {
+        "hit_at_10": 0.4889,
+        "hit_at_50": 0.569,
+        "recall_at_10": 0.1921,
+        "map": 0.1375,
+        "mrr": 0.3242
+      },
+      "stage2": {
+        "raw": {
+          "roc_auc": 0.5883,
+          "pr_auc": 0.2342,
+          "ece": 0.1237,
+          "brier_score": 0.1675,
+          "recall_at_p50": 0.0035
+        },
+        "calibrated": {
+          "roc_auc": 0.5648,
+          "pr_auc": 0.2056,
+          "ece": 0.007,
+          "brier_score": 0.1516,
+          "recall_at_p50": 0.0035
+        }
+      }
+    },
+    "dense_only": {
+      "stage1": {
+        "hit_at_10": 0.4464,
+        "hit_at_50": 0.5326,
+        "recall_at_10": 0.1614,
+        "map": 0.1144,
+        "mrr": 0.298
+      },
+      "stage2": {
+        "raw": {
+          "roc_auc": 0.5948,
+          "pr_auc": 0.2424,
+          "ece": 0.1013,
+          "brier_score": 0.1645,
+          "recall_at_p50": 0.0104
+        },
+        "calibrated": {
+          "roc_auc": 0.5427,
+          "pr_auc": 0.2,
+          "ece": 0.0252,
+          "brier_score": 0.1518,
+          "recall_at_p50": 0.0035
+        }
+      }
+    },
+    "hybrid": {
+      "stage1": {
+        "hit_at_10": 0.532,
+        "hit_at_50": 0.6139,
+        "recall_at_10": 0.2074,
+        "map": 0.1469,
+        "mrr": 0.348
+      },
+      "stage2": {
+        "raw": {
+          "roc_auc": 0.5719,
+          "pr_auc": 0.2248,
+          "ece": 0.1155,
+          "brier_score": 0.1699,
+          "recall_at_p50": 0.0
+        },
+        "calibrated": {
+          "roc_auc": 0.5409,
+          "pr_auc": 0.1933,
+          "ece": 0.022,
+          "brier_score": 0.1518,
+          "recall_at_p50": 0.0
+        }
+      }
+    },
+    "oracle": {
+      "stage1": {
+        "hit_at_10": 1.0,
+        "hit_at_50": 1.0,
+        "recall_at_10": 0.8101,
+        "map": 1.0,
+        "mrr": 1.0
+      }
+    }
+  },
+  "stage2_ablation": {
+    "overlap_only": {
+      "raw": {
+        "roc_auc": 0.4612,
+        "pr_auc": 0.1886,
+        "ece": 0.0251,
+        "brier_score": 0.1569,
+        "recall_at_p50": 0.0069
+      },
+      "calibrated": {
+        "roc_auc": 0.4925,
+        "pr_auc": 0.2036,
+        "ece": 0.0243,
+        "brier_score": 0.1528,
+        "recall_at_p50": 0.0
+      }
+    },
+    "full_monotonic_raw_vs_cal": {
+      "raw": {
+        "roc_auc": 0.5719,
+        "pr_auc": 0.2248,
+        "ece": 0.1155,
+        "brier_score": 0.1699,
+        "recall_at_p50": 0.0
+      },
+      "calibrated": {
+        "roc_auc": 0.5409,
+        "pr_auc": 0.1933,
+        "ece": 0.022,
+        "brier_score": 0.1518,
+        "recall_at_p50": 0.0
+      }
+    },
+    "non_monotonic": {
+      "raw": {
+        "roc_auc": 0.5476,
+        "pr_auc": 0.1967,
+        "ece": 0.1368,
+        "brier_score": 0.1784,
+        "recall_at_p50": 0.0
+      },
+      "calibrated": {
+        "roc_auc": 0.4989,
+        "pr_auc": 0.1809,
+        "ece": 0.0306,
+        "brier_score": 0.1532,
+        "recall_at_p50": 0.0
+      }
+    }
+  }
+}

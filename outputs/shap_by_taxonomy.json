@@ -1,0 +1,72 @@
+{
+  "content": {
+    "count": 220,
+    "mean_abs_shap": {
+      "agent_heterogeneity": 0.891943,
+      "duration_overlap_hours": 0.607437,
+      "repo_churn_14d": 0.607333,
+      "jaccard_candidate_overlap": 0.456039,
+      "issue_text_similarity": 0.416892,
+      "max_single_file_overlap": 0.116429,
+      "expected_overlap": 0.107778,
+      "manifest_overlap": 0.019113,
+      "p_any_overlap": 0.001997
+    }
+  },
+  "modify_delete": {
+    "count": 34,
+    "mean_abs_shap": {
+      "agent_heterogeneity": 1.041272,
+      "repo_churn_14d": 0.871704,
+      "duration_overlap_hours": 0.418009,
+      "issue_text_similarity": 0.33969,
+      "jaccard_candidate_overlap": 0.225311,
+      "max_single_file_overlap": 0.111765,
+      "expected_overlap": 0.056645,
+      "manifest_overlap": 0.005334,
+      "p_any_overlap": 0.001219
+    }
+  },
+  "add_add": {
+    "count": 33,
+    "mean_abs_shap": {
+      "agent_heterogeneity": 0.89358,
+      "repo_churn_14d": 0.744578,
+      "jaccard_candidate_overlap": 0.689975,
+      "duration_overlap_hours": 0.593506,
+      "issue_text_similarity": 0.490629,
+      "max_single_file_overlap": 0.159349,
+      "expected_overlap": 0.134531,
+      "manifest_overlap": 0.007687,
+      "p_any_overlap": 0.002169
+    }
+  },
+  "rename_other": {
+    "count": 1,
+    "mean_abs_shap": {
+      "agent_heterogeneity": 0.871316,
+      "duration_overlap_hours": 0.790887,
+      "issue_text_similarity": 0.636851,
+      "jaccard_candidate_overlap": 0.252691,
+      "repo_churn_14d": 0.238931,
+      "max_single_file_overlap": 0.161683,
+      "expected_overlap": 0.065511,
+      "manifest_overlap": 0.003438,
+      "p_any_overlap": 0.001185
+    }
+  },
+  "clean": {
+    "count": 1250,
+    "mean_abs_shap": {
+      "agent_heterogeneity": 1.203658,
+      "jaccard_candidate_overlap": 0.356521,
+      "duration_overlap_hours": 0.352058,
+      "repo_churn_14d": 0.324336,
+      "issue_text_similarity": 0.203969,
+      "expected_overlap": 0.084539,
+      "max_single_file_overlap": 0.082115,
+      "manifest_overlap": 0.00806,
+      "p_any_overlap": 0.001893
+    }
+  }
+}

@@ -1,0 +1,25 @@
+{
+  "source": "data/splits/train_dev.parquet",
+  "n_tasks": 1639,
+  "n_pairs": 1538,
+  "top_k": 50,
+  "retrieval_hit_rate": {
+    "retrieval_mode": "unsupervised_rrf",
+    "k": 50,
+    "clean_hit_at_k": 0.5819,
+    "contaminated_hit_at_k": 0.7752,
+    "hit_delta": 0.1933,
+    "clean_recall_at_k": 0.272,
+    "contaminated_recall_at_k": 0.441,
+    "recall_delta": 0.169
+  },
+  "conflict_prediction": {
+    "clean_pr_auc": 0.1907,
+    "contaminated_pr_auc": 0.2183,
+    "pr_auc_inflation_delta": 0.0277,
+    "clean_roc_auc": 0.5427,
+    "contaminated_roc_auc": 0.5744,
+    "roc_auc_inflation_delta": 0.0317,
+    "zero_leakage_verified": true
+  }
+}
