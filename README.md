@@ -26,6 +26,20 @@ CollisionGuard predicts whether two concurrent coding-agent tasks will produce a
 - **Stage 2 (Risk & Calibration):** Aggregates pairwise file overlap and scheduling context with monotonic LightGBM and calibrates conflict probabilities via nested out-of-fold (OOF) isotonic regression.
 - **Stage 3 (Queue Gating):** Runs a repository-isolated SimPy discrete-event scheduler that serializes incoming tasks exceeding risk threshold `tau`, evaluated against a matched 5-seed Random Holding Baseline.
 
+```mermaid
+flowchart TD
+    A["Pre-t0 Inputs (T_issue <= T_open)<br/>Issue Text (Tasks A & B) + Pre-t0 File Tree & Commit History"]
+    B["Stage 1: Pre-t0 Localization<br/>BM25 + all-MiniLM-L6-v2 (RRF), 30d/90d Churn, FP-Growth Co-Change, LambdaMART"]
+    C["Stage 2: Risk Modeling & Calibration<br/>9 Pairwise Overlap & Context Features -> Monotonic LightGBM + Nested OOF Isotonic Calibration"]
+    D{"Stage 3: SimPy Repo-Isolated Gate<br/>Calibrated Risk P_cal >= tau (0.15)?"}
+    E["HOLD Task B<br/>Serialize until active conflicting task finishes"]
+    F["DISPATCH in Parallel<br/>Execute concurrently with zero delay"]
+
+    A --> B --> C --> D
+    D -- "Yes (High Risk)" --> E
+    D -- "No (Low Risk)" --> F
+```
+
 ---
 
 ## Key Results Summary
