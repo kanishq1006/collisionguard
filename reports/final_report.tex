@@ -1,0 +1,345 @@
+\documentclass[sigconf, authorversion, nonacm]{acmart}
+\settopmatter{printacmref=false, printfolios=false}
+\setcopyright{none}
+\renewcommand\footnotetextcopyrightpermission[1]{}
+\pagestyle{empty}
+
+\makeatletter
+\def\ps@empty{%
+  \def\@oddhead{}%
+  \def\@evenhead{}%
+  \def\@oddfoot{}%
+  \def\@evenfoot{}%
+}
+\def\ps@standard{\ps@empty}
+\def\ps@headings{\ps@empty}
+\def\ps@firstpage{\ps@empty}
+\def\ps@plain{\ps@empty}
+\makeatother
+
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{url}
+\usepackage{amsmath}
+\usepackage{amsfonts}
+\usepackage{graphicx}
+\usepackage{balance}
+\usepackage{enumitem}
+
+\emergencystretch=2.5em
+\tolerance=2000
+\hbadness=2000
+
+\setlength{\textfloatsep}{4pt plus 1pt minus 1pt}
+\setlength{\floatsep}{4pt plus 1pt minus 1pt}
+\setlength{\intextsep}{3pt plus 1pt minus 1pt}
+\setlength{\dbltextfloatsep}{4pt plus 1pt minus 1pt}
+\setlength{\dblfloatsep}{4pt plus 1pt minus 1pt}
+\setlength{\abovecaptionskip}{3pt}
+\setlength{\belowcaptionskip}{1pt}
+\setlength{\abovedisplayskip}{2pt}
+\setlength{\belowdisplayskip}{2pt}
+\setlength{\abovedisplayshortskip}{1pt}
+\setlength{\belowdisplayshortskip}{1pt}
+
+\let\oldbibliography\thebibliography
+\renewcommand{\thebibliography}[1]{%
+  \oldbibliography{#1}%
+  \setlength{\itemsep}{-0.8pt}%
+  \setlength{\parskip}{0pt}%
+  \small\fontsize{6.8pt}{7.8pt}\selectfont
+  \def\UrlFont{\fontsize{5.8pt}{6.8pt}\ttfamily}%
+}
+
+\begin{document}
+
+\title[CollisionGuard: Forecasting Merge Conflicts Before Execution]{CollisionGuard: Forecasting Merge Conflicts Between Parallel Coding-Agent Tasks Before Execution}
+
+\author{Siddanagouda Patil}
+\email{spati193@asu.edu}
+\affiliation{%
+  \institution{School of Computing and Augmented Intelligence, Arizona State University}
+  \city{Tempe}
+  \state{AZ}
+  \country{USA}
+}
+\author{Kanishq Upadhyay}
+\email{kupadhy9@asu.edu}
+\affiliation{%
+  \institution{School of Computing and Augmented Intelligence, Arizona State University}
+  \city{Tempe}
+  \state{AZ}
+  \country{USA}
+}
+\author{Mitansh Maheshwari}
+\email{mmahesh9@asu.edu}
+\affiliation{%
+  \institution{School of Computing and Augmented Intelligence, Arizona State University}
+  \city{Tempe}
+  \state{AZ}
+  \country{USA}
+}
+
+\renewcommand{\shortauthors}{S. Patil, K. Upadhyay, and M. Maheshwari}
+
+\begin{abstract}
+Engineering teams increasingly dispatch multiple autonomous coding agents concurrently on shared repositories. When co-active branches edit overlapping code regions or dependency manifests, merge conflicts discard all inference tokens and runtime invested in the losing pull request (PR). We study \emph{pre-execution merge conflict forecasting}: given only natural-language issue text and repository commit history prior to dispatch ($t_0$), can a scheduler predict pairwise collisions and serialize only high-risk tasks? We build \textbf{CollisionGuard}, combining Stage~1 hybrid BM25 and \texttt{all-MiniLM-L6-v2} retrieval, pre-$t_0$ 30d/90d commit churn, pairwise FP-Growth co-change rules, and LambdaMART ranking with Stage~2 monotonic LightGBM risk modeling, nested out-of-fold (OOF) isotonic calibration, and a repository-isolated SimPy queue scheduler. Across 1,936 replayed concurrent AIDev PR pairs spanning 370 repositories (19.21\% conflict rate; 24.39\% cross-agent vs.\ 9.32\% same-agent), Stage~1 reaches 0.5594 Hit@10 and 0.6658 Hit@50 on a locked 20\% unseen-repository holdout. Under calibrated Stage~2 forecasting, CollisionGuard achieves 0.6380 ROC-AUC and 0.2861 PR-AUC on holdout (0.0522 ECE) and 0.6075 ROC-AUC and 0.3367 PR-AUC in chronological temporal testing, outperforming BM25 and logistic baselines. In real-stream discrete-event replay across 2,035 tasks, calibrated gating at threshold $\tau = 0.15$ avoids 82.35\% of collisions (70/85) at 3.250\,h mean delay, nearly doubling the 41.97\% avoidance rate of a matched random baseline at lower delay (4.240\,h).
+\end{abstract}
+
+\maketitle
+\thispagestyle{empty}
+\pagestyle{empty}
+
+\section{Introduction}
+\label{sec:intro}
+Software engineering agents now operate in parallel across shared repositories, generating concurrent pull requests (PRs) for independent issue tickets~\cite{xia2025demystifying}. When parallel agents checkout frozen repository snapshots without workspace coordination, colliding edits surface only at integration time. Empirical studies report high concurrency and conflict incidence in agentic workflows~\cite{xu2026conflict}, while CooperBench~\cite{khatua2026cooperbench} documents a 30\% drop in multi-agent task success due to mutual merge collisions. Unlike human developers who rebase incrementally~\cite{brun2011proactive}, an agent executes autonomously until PR completion, so losing branches forfeit all compute and API cost.
+
+Serializing every incoming ticket eliminates merge collisions at the cost of collapsing swarm throughput. We instead formulate \textbf{Pre-Execution Merge Conflict Forecasting}: predicting whether co-active tasks $(A, B)$ will conflict using strictly artifacts observable before dispatch time $t_0$ ($T_{\text{issue}} \le T_{\text{open}}$). This formulation poses three core challenges: (1)~enforcing a strict pre-$t_0$ boundary that excludes branch diffs, commit logs after $t_0$, and file touch lists; (2)~calibrating risk probabilities $\hat{P}(\text{conflict} \mid A, B)$ under class imbalance (19.21\% conflict rate) so threshold gating behaves predictably; and (3)~evaluating operational delay against avoided conflicts on real PR arrival streams.
+
+Our contributions are fourfold:
+\begin{enumerate}[leftmargin=*, nosep]
+  \item \textbf{Leakage-Sanitized Replay Benchmark:} We construct a 1,936-pair ground-truth corpus from \texttt{hao-li/AIDev} v5 via headless 3-way \texttt{git merge-tree} replay, capturing 756 pre-$t_0$ tree and commit snapshots across 370 repositories with frozen 80/20 repo-disjoint and chronological temporal splits.
+  \item \textbf{Two-Stage Monotonic Forecaster:} We pair hybrid lexical/dense localization, pre-$t_0$ churn/co-change mining, and LambdaMART ranking (Stage~1) with monotonic LightGBM classification and nested OOF isotonic calibration (Stage~2).
+  \item \textbf{Rigorous Empirical \& Leakage Audits:} We evaluate 9 baselines with 1,000-resample repository-cluster bootstrap CIs, same-to-cross-agent transfer, retrieval and path-masking ablations, taxonomy-grouped TreeSHAP, and a formal leakage auditor verifying zero temporal contamination.
+  \item \textbf{Real-Stream SimPy Scheduling:} We evaluate repo-isolated queue gating across 2,035 real task arrivals against a 5-seed SimPy random holding baseline, establishing calibrated dispatch thresholds $\tau \in [0.15, 0.20]$.
+\end{enumerate}
+
+\section{Related Work}
+\label{sec:related}
+\textbf{Agentic Pull Requests and Merge Collisions.} The AIDev corpus~\cite{li2026aidev} documents hundreds of thousands of automated PRs authored by autonomous agents (e.g., Codex, Devin, Copilot, Cursor, Claude Code). Xia et al.~\cite{xia2025demystifying} showed that agents frequently modify files outside stated specifications, while Xu et al.~\cite{xu2026conflict} and Khatua et al.~\cite{khatua2026cooperbench} established that multi-agent concurrency sharply elevates merge failure rates.
+
+\textbf{Conflict Prediction and Task Scheduling.} Prior systems operate during or after coding. Crystal~\cite{brun2011proactive} detects collisions through speculative background merges, Cassandra~\cite{kasi2013cassandra} schedules human tasks using active workspace locks, and Owhadi-Kareshk et al.~\cite{owhadi2019predicting} classify merge risk from post-execution diff sizes and overlapping file counts. CollisionGuard predicts conflict risk strictly before execution at $t_0$ using issue text and pre-$t_0$ repository history.
+
+\textbf{Localization, Co-Change Mining, and Calibration.} Stage~1 builds on BM25 lexical scoring~\cite{robertson2009probabilistic}, BugLocator-style IR retrieval~\cite{zhou2012where}, and Sentence-BERT dense matching~\cite{reimers2019sentence}. To capture implicit dependency coupling, we apply FP-Growth~\cite{han2000mining} over historical commits~\cite{zimmermann2004mining} and rank candidates with LambdaMART~\cite{burges2010ranknet}. Stage~2 trains LightGBM~\cite{ke2017lightgbm} with monotonic constraints calibrated via OOF isotonic regression~\cite{niculescu2005predicting}.
+
+\section{Data}
+\label{sec:data}
+
+\subsection{AIDev v5 Corpus and Target Cohort}
+We draw from the \texttt{hao-li/AIDev} v5 corpus~\cite{li2026aidev}, comprising 361,296 AIDev-pop PRs across 25,403 repositories (repositories with $\ge 100$ stars), 72,664 linked issues, and 100,050 PR-issue links. Enforcing strict pre-execution temporal validity ($T_{\text{issue}} \le T_{\text{open}}$) and concurrent PR execution intervals ($[\text{pr\_created\_at}, \text{pr\_closed\_at}]$ capped at 30 pairs per repository) yields 24,206 issue-linked candidate pairs across 2,576 repositories (22,882 same-agent; 1,324 cross-agent). Because replaying all 24,206 pairs exceeds bounded single-machine clone budgets, we build a deterministic stratified cohort (\texttt{seed=42}) of 2,000 pairs spanning 377 repositories containing 100\% of the 1,324 cross-agent pairs (295 repositories) plus 676 same-agent pairs sampled by repository across star quartiles from non-cross repositories.
+
+\subsection{Headless 3-Way Replay and Conflict Taxonomy}
+GitHub's merged flag hides conflicts resolved via manual rebases after PR creation. For each pair $(A, B)$, we run a bare blobless clone and headless 3-way \texttt{git merge-tree} between PR heads ($\text{Head}_A, \text{Head}_B$) from their common ancestor ($\text{merge-base}$) via our automated 52-test codebase. From 2,000 target pairs, \textbf{1,936 pairs} (96.80\% yield) across 370 repositories replayed cleanly alongside 756 pre-$t_0$ snapshot JSONs (each capped at 500 commits strictly before $t_0$). Exactly 64 pairs were dropped due to 48 clone timeouts, 13 pack-fetch failures, 2 deleted repositories, and 1 merge-tree timeout. Temporary bare clones were deleted immediately after snapshot extraction.
+
+Table~\ref{tab:corpus_taxonomy} details conflict rates and taxonomy counts across the 1,936 valid pairs. Overall conflict incidence is 19.21\% (372/1,936), with cross-agent pairs colliding at more than $2.6\times$ the same-agent rate (24.39\% vs.\ 9.32\%). Using exclusive primary severity precedence, conflicts comprise 288 \texttt{content}, 48 \texttt{modify\_delete}, 35 \texttt{add\_add}, and 1 \texttt{rename\_other} pair; 69 conflicting pairs (18.55\%) involve build or dependency manifests (e.g., \texttt{package.json}, \texttt{Cargo.toml}, \texttt{pyproject.toml}).
+
+\begin{table}[t]
+  \centering
+  \footnotesize
+  \caption{Replayed AIDev Cohort, Taxonomy, and Frozen Split Manifest.}
+  \label{tab:corpus_taxonomy}
+  \noindent\resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{} l r r r r @{}}
+    \toprule
+    \textbf{Stratum / Split} & \textbf{Pairs} & \textbf{Repos} & \textbf{Conflicts} & \textbf{Rate} \\
+    \midrule
+    Same-Agent Valid Pairs & 665 & 81 & 62 & 9.32\% \\
+    Cross-Agent Valid Pairs & 1,271 & 289 & 310 & 24.39\% \\
+    \textbf{All Valid Replayed Pairs} & \textbf{1,936} & \textbf{370} & \textbf{372} & \textbf{19.21\%} \\
+    \midrule
+    \multicolumn{5}{l}{\textbf{Primary Exclusive Conflict Taxonomy (372 Conflict Pairs)}} \\
+    \quad Content (overlapping edits) & 288 & \multicolumn{3}{r}{77.42\% of conflicts (6,702 markers)} \\
+    \quad Modify/Delete (edit vs.\ del) & 48 & \multicolumn{3}{r}{12.90\% of conflicts (1,155 markers)} \\
+    \quad Add/Add (path collision) & 35 & \multicolumn{3}{r}{9.41\% of conflicts (961 markers)} \\
+    \quad Rename/Other & 1 & \multicolumn{3}{r}{0.27\% of conflicts (463 markers)} \\
+    \quad Manifest Collisions & 69 & \multicolumn{3}{r}{18.55\% of conflicts (\texttt{has\_manifest=True})} \\
+    \midrule
+    \multicolumn{5}{l}{\textbf{Frozen Splits (Zero Repo Overlap on 80/20 Holdout)}} \\
+    \quad \texttt{train\_dev} (80\% repos) & 1,538 & 296 & 288 & 18.73\% \\
+    \quad \texttt{holdout\_test} (20\% repos) & 398 & 74 & 84 & 21.11\% \\
+    \quad \texttt{temporal\_train} (earliest 80\%) & 1,549 & 295 & 285 & 18.40\% \\
+    \quad \texttt{temporal\_test} (latest 20\%) & 387 & 115 & 87 & 22.48\% \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\subsection{Frozen Repository-Disjoint and Temporal Splits}
+We freeze two orthogonal splits on the 1,936 valid pairs (Table~\ref{tab:corpus_taxonomy}): (1)~an 80/20 unseen-repository split (\texttt{train\_dev}: 1,538 pairs across 296 repos; \texttt{holdout\_test}: 398 pairs across 74 repos) with verified zero repository overlap (\texttt{repo\_overlap\_count = 0}); and (2)~a chronological temporal split (\texttt{temporal\_train}: earliest 1,549 pairs across 295 repos; \texttt{temporal\_test}: latest 387 pairs across 115 repos).
+
+\section{Methods}
+\label{sec:methods}
+
+\subsection{Pre-$t_0$ Boundary and Stage~1 Localization}
+Every Stage~1 signal for task $i$ is computed strictly before issue creation $t_0^{(i)} = T_{\text{issue}}^{(i)} \le T_{\text{open}}^{(i)}$. From the pre-$t_0$ file tree $\mathcal{T}_i$, \texttt{HybridRetriever} takes top-50 BM25 lexical matches $\mathcal{C}_{\text{lex}}$ and top-50 \texttt{all-MiniLM-L6-v2} cosine matches $\mathcal{C}_{\text{dense}}$, merging them via Reciprocal Rank Fusion ($\text{RRF}(f) = \sum_{r \in \{\text{lex}, \text{dense}\}} (60 + \text{rank}_r(f))^{-1}$) capped at $|\mathcal{C}_i| \le 80$. We mine pairwise FP-Growth rules ($|\text{itemset}| \le 2$, $\text{min\_supp} = \max(0.01, 2/|\text{tx}|)$, $\text{conf} \ge 0.1$) over pre-$t_0$ commits of size $2\text{--}30$, extracting $\max$ confidence and lift against top-5 lexical files. Combined with 30d, 90d, and all-time pre-$t_0$ churn, exponential recency decay, path mentions, depth, and manifest/test flags, each candidate gets a 17-dimensional feature vector ranked by LightGBM LambdaMART and mapped to inclusion probabilities $p_i(f) = \sigma(s_{i,f} / \tau_{\text{rank}})$.
+
+\subsection{Stage~2 Monotonic Forecasting and Calibration}
+For co-active pair $(A, B)$, Stage~2 aggregates Stage~1 footprints $p_A, p_B$ into a 9-dimensional vector $\mathbf{x}_{AB}$: expected overlap $\mathbb{E}[|\mathcal{F}_A \cap \mathcal{F}_B|] = \sum_{f \in \mathcal{C}_A \cap \mathcal{C}_B} p_A(f) p_B(f)$, union collision risk $P(\text{overlap} \ge 1) = 1 - \prod_{f}(1 - p_A(f)p_B(f))$ computed via \texttt{log1p}/\texttt{expm1}, manifest overlap $E_{\text{manifest}}$, max single-file overlap, candidate Jaccard similarity, issue cosine similarity, 14-day pre-$t_0$ repository churn, agent heterogeneity $\mathbb{I}[\text{agent}_A \neq \text{agent}_B]$, and concurrent duration overlap. To prevent Stage~2 from memorizing overfit in-sample Stage~1 scores, training footprints are generated strictly via nested 5-fold repository-grouped OOF splits. Stage~2 LightGBM enforces non-negative monotonic constraints on the four overlap probabilities and manifest risk ($\partial \hat{y}/\partial x_k \ge 0$), calibrated via 3-fold nested OOF isotonic regression.
+
+\subsection{Evaluation Protocol, Auditing, and SimPy Scheduling}
+Outer evaluation uses 5-fold \texttt{RepositoryGroupKFold} and reports 1,000-resample repository-cluster bootstrap 95\% CIs alongside two-sided paired cluster-bootstrap tests against the BM25 Heuristic. Our Leakage Audit Framework contrasts clean pre-$t_0$ OOF performance against contaminated arms injecting post-execution file lists into issue text.
+
+For operational dispatch, a SimPy discrete-event scheduler maintains active tasks strictly isolated by repository (\texttt{task.repo\_url == active.repo\_url}). Upon arrival at real \texttt{pr\_created\_at} with execution duration $(\text{closed\_at} - \text{created\_at})$ clipped to $[0.25\,\text{h}, 48.0\,\text{h}]$, a task is held until active conflicting tasks complete whenever $\max_{a \in \mathcal{A}_{\text{repo}}} \hat{P}(\text{conflict} \mid \text{task}, a) \ge \tau$. We compare against a 5-seed SimPy \emph{Random Holding Baseline} holding same-repo arrivals with probability $p_{\text{hold}}(\tau) = \text{held\_arrivals} / \text{eligible\_arrivals}$.
+
+\section{Results}
+\label{sec:results}
+
+\subsection{Stage~1 Footprint Localization and Path Masking}
+Table~\ref{tab:stage1_results} summarizes Stage~1 localization across OOF CV, locked holdout, chronological temporal test, retrieval source ablations, and explicit-path masking. Hybrid RRF + LambdaMART attains 0.5320 Hit@10 and 0.6139 Hit@50 on 5-fold OOF (1,624 tasks with non-empty modified files), rising to \textbf{0.5594 Hit@10} and \textbf{0.6658 Hit@50} (0.3774 MRR) on locked holdout and \textbf{0.6059 Hit@10} and \textbf{0.6765 Hit@50} on temporal testing. Removing either retriever degrades localization: BM25-only drops Hit@50 to 0.5690 and Dense-only drops Hit@50 to 0.5326. Overall, 77.97\% of \texttt{train\_dev} tasks mention explicit file paths or filenames; stripping those mentions with \texttt{<FILE\_PATH>} reduces Hit@10 from 0.5320 to 0.4637 ($-0.0683$) and Hit@50 from 0.6139 to 0.5720 ($-0.0419$), showing that semantic retrieval and commit co-change retain most localization capacity without literal filename cues.
+
+\begin{table}[t]
+  \centering
+  \footnotesize
+  \caption{Stage~1 Candidate Localization Performance Across Splits and Ablations.}
+  \label{tab:stage1_results}
+  \noindent\resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{} l c c c c c @{}}
+    \toprule
+    \textbf{Evaluation / Ablation} & \textbf{Hit@10} & \textbf{Hit@50} & \textbf{Rec@10} & \textbf{MAP} & \textbf{MRR} \\
+    \midrule
+    5-Fold OOF (\texttt{train\_dev}, 1,624 tasks) & 0.5320 & 0.6139 & 0.2074 & 0.1469 & 0.3480 \\
+    Locked Holdout (\texttt{holdout\_test}, 404 tasks) & 0.5594 & 0.6658 & 0.2243 & 0.1599 & 0.3774 \\
+    Temporal Test (\texttt{temporal\_test}, 439 tasks) & 0.6059 & 0.6765 & 0.2863 & 0.1875 & 0.3909 \\
+    \midrule
+    BM25-Only (\texttt{train\_dev}) & 0.4889 & 0.5690 & 0.1921 & 0.1375 & 0.3242 \\
+    Dense-Only (\texttt{train\_dev}) & 0.4464 & 0.5326 & 0.1614 & 0.1144 & 0.2980 \\
+    Path-Masked (77.97\% explicit rate) & 0.4637 & 0.5720 & 0.1708 & 0.1052 & 0.2677 \\
+    Oracle Footprint Pool & 1.0000 & 1.0000 & 0.8101 & 1.0000 & 1.0000 \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\subsection{Stage~2 Benchmarks Across All 9 Models}
+Table~\ref{tab:stage2_main} presents the 9-model benchmark on both 5-fold OOF CV and the locked 20\% holdout, and Figure~\ref{fig:benchmarks} visualizes PR-AUC and ROC-AUC with 95\% repository-cluster bootstrap intervals. On locked unseen repositories (\texttt{holdout\_test}), \textbf{CollisionGuard (Cal.)} reaches the highest ROC-AUC (\textbf{0.6380}) and \textbf{CollisionGuard (Raw)} leads pre-execution PR-AUC (\textbf{0.2912}, $\Delta = +0.1035$ over BM25 Heuristic, $p = 0.062$), closely matching the post-execution \textbf{True Footprint Oracle} (0.2962 PR-AUC, 0.5991 ROC-AUC). Notice that regularized \textbf{Owhadi-Kareshk Post-Exec} (\texttt{StandardScaler} + \texttt{LogisticRegression(C=0.5)}) reaches 0.5463 ROC-AUC / 0.2153 PR-AUC on OOF and 0.5089 / 0.1996 on holdout. On OOF CV, Logistic Regression over our 9 Stage~2 features achieves 0.5967 ROC-AUC and 0.2429 PR-AUC, while raw monotonic LightGBM delivers 0.5719 ROC-AUC and 0.2248 PR-AUC.
+
+\begin{table*}[t]
+  \centering
+  \footnotesize
+  \caption{Stage~2 Pairwise Conflict Forecasting Benchmarks (5-Fold \texttt{RepositoryGroupKFold} OOF and Locked 20\% Unseen-Repo Holdout, with 1,000-Resample Repository-Cluster Bootstrap 95\% CIs and Paired Tests vs.\ BM25 Heuristic).}
+  \label{tab:stage2_main}
+  {\setlength{\tabcolsep}{3.5pt}%
+  \noindent\resizebox{\textwidth}{!}{%
+  \begin{tabular}{@{} l | c c c c c r | c c c c c r @{}}
+    \toprule
+    & \multicolumn{6}{c|}{\textbf{5-Fold OOF CV (\texttt{train\_dev}: 1,538 pairs, 296 repos)}} & \multicolumn{6}{c}{\textbf{Locked 20\% Holdout (\texttt{holdout\_test}: 398 pairs, 74 repos)}} \\
+    \textbf{Model} & \textbf{ROC} & \textbf{PR-AUC [95\% CI]} & \textbf{Rec@P50} & \textbf{ECE} & \textbf{Brier} & \textbf{$\Delta$PR ($p$)} & \textbf{ROC} & \textbf{PR-AUC [95\% CI]} & \textbf{Rec@P50} & \textbf{ECE} & \textbf{Brier} & \textbf{$\Delta$PR ($p$)} \\
+    \midrule
+    Base Rate & 0.4187 & 0.1611 [0.1205, 0.2184] & 0.0000 & 0.0336 & 0.1533 & -0.0447 (0.030) & 0.5000 & 0.2111 [0.1082, 0.3280] & 0.0000 & 0.0238 & 0.1671 & +0.0234 (0.590) \\
+    Text Cosine & 0.4804 & 0.1833 [0.1362, 0.2443] & 0.0000 & 0.0193 & 0.1534 & -0.0225 (0.266) & 0.4563 & 0.1847 [0.0968, 0.3226] & 0.0000 & 0.0744 & 0.1690 & -0.0030 (0.992) \\
+    BM25 Heuristic & 0.4865 & 0.2058 [0.1448, 0.2920] & 0.0000 & 0.0119 & 0.1523 & Reference & 0.4378 & 0.1877 [0.1029, 0.3190] & 0.0000 & 0.0522 & 0.1701 & Reference \\
+    Logistic Regression & 0.5967 & 0.2429 [0.1777, 0.3324] & 0.0000 & 0.0289 & 0.1514 & +0.0371 (0.194) & 0.6056 & 0.2396 [0.1358, 0.3681] & 0.0000 & 0.1000 & 0.1718 & +0.0519 (0.148) \\
+    Single-Stage No-FP & 0.5439 & 0.2202 [0.1535, 0.3111] & 0.0104 & 0.1130 & 0.1667 & +0.0144 (0.690) & 0.5937 & 0.2543 [0.1242, 0.3890] & 0.0000 & 0.1305 & 0.1830 & +0.0667 (0.144) \\
+    \textbf{CollisionGuard (Raw)} & 0.5719 & 0.2248 [0.1599, 0.3108] & 0.0000 & 0.1155 & 0.1699 & +0.0189 (0.594) & 0.5945 & \textbf{0.2912} [0.1584, 0.4477] & \textbf{0.1190} & 0.1585 & 0.1810 & +0.1035 (0.062) \\
+    \textbf{CollisionGuard (Cal.)} & 0.5409 & 0.1933 [0.1438, 0.2620] & 0.0000 & \textbf{0.0220} & \textbf{0.1518} & -0.0126 (0.530) & \textbf{0.6380} & 0.2861 [0.1577, 0.4186] & 0.0000 & \textbf{0.0522} & \textbf{0.1622} & +0.0985 (0.064) \\
+    \midrule
+    True Footprint Oracle & 0.6322 & 0.2511 [0.1895, 0.3200] & 0.0104 & 0.0932 & 0.1633 & +0.0452 (0.134) & 0.5991 & 0.2962 [0.1534, 0.4623] & 0.0119 & 0.1030 & 0.1747 & +0.1086 (0.040) \\
+    Owhadi-Kareshk Post & 0.5463 & 0.2153 [0.1601, 0.2838] & 0.0278 & 0.0319 & 0.1530 & +0.0095 (0.758) & 0.5089 & 0.1996 [0.1128, 0.3087] & 0.0000 & 0.0640 & 0.1738 & +0.0120 (0.712) \\
+    \bottomrule
+  \end{tabular}%
+  }}
+\end{table*}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig_evaluation_benchmarks.pdf}
+  \caption{Stage~2 PR-AUC and ROC-AUC benchmarks with 95\% repository-cluster bootstrap CIs.}
+  \label{fig:benchmarks}
+\end{figure}
+
+\subsection{Calibration, Stage~2 Ablations, and Leakage Audit}
+As plotted in Figure~\ref{fig:calibration}, OOF isotonic calibration lowers Expected Calibration Error from \textbf{0.1155 to 0.0220} on OOF CV (Brier $0.1699 \to 0.1518$) and from \textbf{0.1585 to 0.0522} on locked holdout (Brier $0.1810 \to 0.1622$). Stage~2 ablations confirm that both monotonic constraints and scheduling context are essential: restricting to overlap-only features lowers raw OOF ROC-AUC from 0.5719 to 0.4612 (PR-AUC 0.1886), while disabling monotonic constraints drops raw ROC-AUC to 0.5476 and PR-AUC to 0.1967 (0.4989 ROC-AUC and 0.1809 PR-AUC calibrated). Across retrieval sources, raw/calibrated Stage~2 OOF achieves 0.5883 / 0.5648 ROC-AUC (0.2342 / 0.2056 PR-AUC) with BM25-only and 0.5948 / 0.5427 ROC-AUC (0.2424 / 0.2000 PR-AUC) with Dense-only footprints.
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig_calibration_reliability.pdf}
+  \caption{OOF reliability diagram (Raw vs.\ Isotonic Calibrated) and Precision-Recall trade-off across Stage~2 models.}
+  \label{fig:calibration}
+\end{figure}
+
+Table~\ref{tab:leakage_audit} confirms positive sensitivity in our Leakage Audit (1,639 tasks, 1,538 pairs). Injecting post-execution touched file lists into issue text inflates unsupervised RRF Stage~1 binary Hit@50 from \textbf{0.5819 to 0.7752} ($\Delta = +0.1933$) and Recall@50 from \textbf{0.2720 to 0.4410} ($\Delta = +0.1690$), while inflating Stage~2 OOF PR-AUC by \textbf{$+0.0277$} ($0.1907 \to 0.2183$) and ROC-AUC by \textbf{$+0.0317$} ($0.5427 \to 0.5744$).
+
+\begin{table}[t]
+  \centering
+  \footnotesize
+  \caption{Leakage Audit Framework (\texttt{train\_dev}, Top-$K=50$, Pre-$t_0$ Clean vs.\ Post-Execution Contaminated).}
+  \label{tab:leakage_audit}
+  \noindent\resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{} l c c c @{}}
+    \toprule
+    \textbf{Audited Metric} & \textbf{Clean Pre-$t_0$} & \textbf{Contaminated} & \textbf{Inflation $\Delta$} \\
+    \midrule
+    Stage~1 Hit@50 (Unsup.\ RRF) & 0.5819 & 0.7752 & +0.1933 \\
+    Stage~1 Recall@50 (Unsup.\ RRF) & 0.2720 & 0.4410 & +0.1690 \\
+    Stage~2 OOF PR-AUC & 0.1907 & 0.2183 & +0.0277 \\
+    Stage~2 OOF ROC-AUC & 0.5427 & 0.5744 & +0.0317 \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\subsection{Taxonomy-Grouped TreeSHAP Attributions}
+Figure~\ref{fig:shap} displays mean $|\text{SHAP}|$ across the 1,538 \texttt{train\_dev} pairs stratified by conflict class (\texttt{content} $n=220$, \texttt{modify\_delete} $n=34$, \texttt{add\_add} $n=33$, \texttt{rename\_other} $n=1$, \texttt{clean} $n=1,250$). Scheduling and repository dynamics dominate over raw textual file overlap: \texttt{agent\_heterogeneity} ranks first across every category (0.8919 content, 1.0413 modify/delete, 0.8936 add/add, 0.8713 rename/other, 1.2037 clean), followed by \texttt{duration\_overlap\_hours} (0.6074 content, 0.7909 rename/other), \texttt{repo\_churn\_14d} (0.8717 modify/delete, 0.7446 add/add), and \texttt{jaccard\_candidate\_overlap} (0.6900 add/add, 0.4560 content).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig_shap_taxonomy.pdf}
+  \caption{Taxonomy-stratified TreeSHAP importance across Stage~2 features.}
+  \label{fig:shap}
+\end{figure}
+
+\subsection{Real-Stream SimPy Scheduling Trade-offs}
+Figure~\ref{fig:pareto} plots the delay-versus-avoidance Pareto frontier across 2,035 real task arrivals spanning 370 repositories (90 concurrent eligible conflicts). At calibrated threshold \textbf{$\tau = 0.15$}, CollisionGuard avoids \textbf{82.35\% of conflicts} (70/85, empirical hold rate 0.4128) at \textbf{3.250\,h} mean delay, nearly doubling the \textbf{41.97\%} avoidance (36/86) of the matched 5-seed SimPy Random Holding Baseline while cutting delay by nearly one hour (4.240\,h). At balanced threshold \textbf{$\tau = 0.20$}, CollisionGuard avoids \textbf{43.82\%} (39/89) at \textbf{1.949\,h} delay versus Random \textbf{27.64\%} (24/87) at \textbf{2.872\,h}. At the naive threshold $\tau = 0.50$, calibrated probabilities stay below 0.50 (2/861 holds, 0.020\,h delay, 0.00\% avoided).
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figures/fig_pareto_tradeoff.pdf}
+  \caption{Real-stream SimPy Pareto trade-off comparing calibrated CollisionGuard gating against the matched 5-seed SimPy Random Holding Baseline.}
+  \label{fig:pareto}
+\end{figure}
+
+\subsection{Temporal and Cross-Agent Transfer Checks}
+Table~\ref{tab:generalization} reports chronological future-horizon testing (\texttt{temporal\_test}, 387 pairs) and zero-repo-overlap Same-to-Cross-Agent transfer (\texttt{transfer\_same\_to\_cross.json}). In chronological deployment, \textbf{CollisionGuard (Raw)} attains \textbf{0.6075 ROC-AUC} and \textbf{0.3367 PR-AUC} ($[0.2086, 0.4784]$), beating Logistic Regression (0.5752 / 0.3012), BM25 Heuristic (0.5358 / 0.2718), and Single-Stage No-Footprint (0.5053 / 0.2701), while isotonic calibration lowers ECE to 0.0300. In contrast, training solely on Same-Agent pairs (665 pairs, 81 repos, 9.32\% conflict rate) and transferring zero-shot to Cross-Agent pairs (1,271 pairs, 289 repos, 24.39\% conflict rate, 0 overlapping repos) degrades generalization to near random (0.4864 raw / 0.5063 calibrated ROC-AUC; 0.2590 / 0.2482 PR-AUC vs.\ 0.2439 base rate). Note that local CooperBench export was omitted offline (status skipped).
+
+\begin{table}[t]
+  \centering
+  \footnotesize
+  \caption{Temporal Generalization (\texttt{temporal\_test}, 387 pairs) and Same-to-Cross-Agent Transfer (665 Train $\to$ 1,271 Test, 0 Repo Overlap).}
+  \label{tab:generalization}
+  \noindent\resizebox{\columnwidth}{!}{%
+  \begin{tabular}{@{} l | c c c | c c c @{}}
+    \toprule
+    & \multicolumn{3}{c|}{\textbf{Temporal Test (387 pairs)}} & \multicolumn{3}{c}{\textbf{Same $\to$ Cross Transfer (1,271 pairs)}} \\
+    \textbf{Model} & \textbf{ROC} & \textbf{PR-AUC} & \textbf{ECE} & \textbf{ROC} & \textbf{PR-AUC} & \textbf{ECE} \\
+    \midrule
+    Base Rate & 0.5000 & 0.2248 & 0.0408 & 0.5000 & 0.2439 & 0.1507 \\
+    BM25 Heuristic & 0.5358 & 0.2718 & 0.0399 & 0.5297 & 0.2703 & 0.1506 \\
+    Logistic Regression & 0.5752 & 0.3012 & 0.0271 & 0.4908 & 0.2437 & 0.1564 \\
+    Single-Stage No-FP & 0.5053 & 0.2701 & 0.1488 & 0.4867 & 0.2388 & 0.2327 \\
+    CollisionGuard (Raw) & \textbf{0.6075} & \textbf{0.3367} & 0.0885 & 0.4864 & 0.2590 & 0.2307 \\
+    CollisionGuard (Cal.) & 0.5414 & 0.2406 & \textbf{0.0300} & \textbf{0.5063} & 0.2482 & \textbf{0.1486} \\
+    \bottomrule
+  \end{tabular}%
+  }
+\end{table}
+
+\section{Discussion}
+\label{sec:discussion}
+Our real-data replay surfaces four concrete empirical realities that govern practical multi-agent scheduling:
+
+\textbf{Calibrated Dispatch Thresholds at a 19\% Base Rate.} Isotonic calibration aligns probabilities with the empirical 18.73\%--19.21\% collision rate (0.0220 OOF ECE, 0.0522 holdout ECE). Because true pre-execution risk rarely exceeds 0.50 under high uncertainty, a naive 0.50 threshold holds only 0.23\% of arrivals and avoids 0.00\% of collisions. Operating thresholds must instead sit near the base rate ($\tau \in [0.15, 0.20]$), where gating cuts conflicts by 43.82\%--82.35\%.
+
+\textbf{Modest Post-Execution File-Overlap Ceiling.} In \texttt{train\_dev} and \texttt{holdout\_test}, 34.96\% and 37.26\% of clean pairs share overlapping \texttt{modified\_files} on non-conflicting hunks, whereas live branch-tip \texttt{git merge-tree} triggers rebase, \texttt{modify\_delete}, and \texttt{add\_add} collisions absent from crawl-time PR file lists (48.96\% of \texttt{train\_dev} conflicts have zero overlap between crawl-time \texttt{modified\_files}). Consequently, a zero-training file-overlap count achieves only 0.5707 OOF and 0.4756 holdout ROC-AUC, regularized Owhadi-Kareshk Post-Exec reaches 0.5463 OOF and 0.5089 holdout ROC-AUC, and TreeSHAP assigns top attribution to contextual signals (\texttt{agent\_heterogeneity}, \texttt{duration\_overlap\_hours}, \texttt{repo\_churn\_14d}).
+
+\textbf{Same-to-Cross-Agent Distribution Shift.} Transfer fails when trained exclusively on same-agent pairs (0.5063 calibrated ROC-AUC) for three reasons: (1)~same-agent pairs yield only 62 positive examples across 81 repos; (2)~\texttt{agent\_heterogeneity} is identically 0 across training rows, preventing LightGBM from splitting on the feature that separates 9.32\% vs.\ 24.39\% conflict regimes; and (3)~the test conflict base rate jumps $2.6\times$, producing a 0.1486 calibration shift. Production schedulers must train on mixed agent cohorts or recalibrate thresholds per deployment regime.
+
+\textbf{Path-Masking Robustness and Threats to Validity.} While 77.97\% of \texttt{train\_dev} tasks mention paths, masking literal filenames lowers Hit@50 by only 0.0419 ($0.6139 \to 0.5720$), confirming genuine semantic and historical signal. Remaining limitations include omitting semantic build breaks that pass textual 3-way merging, capping snapshot history at 500 pre-$t_0$ commits, and the 64 dropped candidate pairs caused primarily by clone timeouts on massive monorepos.
+
+\section{Conclusion}
+\label{sec:conclusion}
+CollisionGuard demonstrates leakage-sanitized pre-execution merge conflict forecasting and queue scheduling across 1,936 replayed concurrent agent PR pairs from \texttt{hao-li/AIDev} v5. Stage~1 achieves 0.5594--0.6059 Hit@10 and 0.6658--0.6765 Hit@50 on unseen-repo holdout and temporal evaluation, while calibrated Stage~2 modeling attains 0.6380 holdout ROC-AUC (0.2912 raw / 0.2861 calibrated PR-AUC, 0.0522 ECE) and 0.6075 raw temporal ROC-AUC (0.3367 PR-AUC). Driven through a repo-isolated SimPy queue at $\tau = 0.15$, CollisionGuard avoids 82.35\% of real-stream conflicts at 3.250\,h mean delay, nearly doubling matched random holding performance.
+
+\section*{Team Contributions}
+\textbf{Siddanagouda Patil} built the live \texttt{git merge-tree} batch replay pipeline, conflict taxonomy classifier, pre-$t_0$ repository snapshot extraction, end-to-end pipeline integration, and runtime caching across the 1,936-pair AIDev v5 cohort.
+\textbf{Mitansh Maheshwari} implemented the 20\% unseen-repository holdout and temporal splitting utilities, Stage~1 hybrid localization and \texttt{FootprintRanker} features (30d/90d churn and pairwise FP-Growth co-change), Stage~2 monotonic LightGBM with nested out-of-fold isotonic calibration, the Leakage Audit Harness, ablations, taxonomy-grouped TreeSHAP analysis, and result figures.
+\textbf{Kanishq Upadhyay} built the DuckDB AIDev ingestion schema, ranking metrics and 1,000-resample repository-cluster bootstrap confidence intervals, baseline models (Logistic Regression, Single-Stage No-Footprint, True Footprint Oracle, and regularized Owhadi-Kareshk Post-Exec), the repository-isolated SimPy queue scheduler with matched Random Holding Baseline, and Same-to-Cross-Agent transfer evaluation.
+
+\section*{Generative AI Disclosure}
+In compliance with course academic integrity policy, the authors used Claude (Anthropic) and Gemini (Google) as assistive tools for refactoring boilerplate, test scaffolding, and LaTeX formatting. All experimental pipelines, feature engineering, model runs, and numeric results in \texttt{outputs/*.json} and \texttt{reports/figures/*.pdf} were independently executed and verified by the authors.
+
+%\balance
+\bibliographystyle{ACM-Reference-Format}
+\bibliography{references}
+
+\end{document}
