@@ -31,16 +31,30 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="CollisionGuard Feature Leakage Audit Runner")
     parser.add_argument("--input", type=str, default="data/splits/train_dev.parquet", help="Input Parquet pairs file")
     parser.add_argument("--snapshots-dir", type=str, default="data/interim/repo_snapshots", help="Pre-t0 repo snapshots directory")
-    parser.add_argument("--output-dir", type=str, default="outputs", help="Directory to save leakage_audit.json")
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Directory to save leakage_audit.json (default: outputs; outputs/synthetic with --synthetic)",
+    )
     parser.add_argument("--seed", type=int, default=42, help="Random state seed")
     parser.add_argument("--top-k", type=int, default=50, help="Candidate retrieval top-k cutoff")
     parser.add_argument("--synthetic", action="store_true", help="Run on synthetic fallback benchmark")
     args = parser.parse_args()
 
+    # Never fall back to synthetic data silently: that overwrote the committed outputs/leakage_audit.json.
+    if not args.synthetic and not Path(args.input).exists():
+        parser.error(
+            f"--input {args.input} does not exist. Create the splits first (README step 2) "
+            "or pass --synthetic for a smoke run."
+        )
+    if args.output_dir is None:
+        args.output_dir = "outputs/synthetic" if args.synthetic else "outputs"
+
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    if not args.synthetic and Path(args.input).exists():
+    if not args.synthetic:
         pairs, repo_file_trees, snap_map, _ = load_pairs_from_parquet(args.input, snapshots_dir=args.snapshots_dir)
         tasks = list({t.task_id: t for p in pairs for t in (p.task_a, p.task_b)}.values())
         source_name = args.input

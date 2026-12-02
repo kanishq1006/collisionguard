@@ -23,6 +23,8 @@ data/splits/*.parquet
 *.parquet
 *.jsonl
 *.log
+# --synthetic smoke runs of the scripts write here, never over the committed outputs/
+outputs/synthetic/
 
 # Distribution / packaging
 build/

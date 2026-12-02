@@ -227,7 +227,12 @@ def main() -> None:
     parser.add_argument("--train-dev", type=str, default="data/splits/train_dev.parquet", help="Train/dev Parquet split")
     parser.add_argument("--holdout", type=str, default="data/splits/holdout_test.parquet", help="Locked holdout Parquet split")
     parser.add_argument("--snapshots-dir", type=str, default="data/interim/repo_snapshots", help="Pre-t0 repo snapshots directory")
-    parser.add_argument("--output-dir", type=str, default="outputs", help="Directory to write pipeline JSON/Parquet outputs")
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Directory to write pipeline JSON/Parquet outputs (default: outputs; outputs/synthetic with --synthetic)",
+    )
     parser.add_argument("--n-splits", type=int, default=5, help="RepositoryGroupKFold splits")
     parser.add_argument("--n-bootstrap", type=int, default=1000, help="Cluster-bootstrap resamples")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
@@ -235,18 +240,30 @@ def main() -> None:
     parser.add_argument("--synthetic", action="store_true", help="Force synthetic benchmark mode")
     args = parser.parse_args()
 
+    # A missing input used to fall back to synthetic data silently and overwrite the
+    # committed real-data results in outputs/; require --synthetic for that instead.
+    if not args.synthetic and not Path(args.train_dev).exists():
+        parser.error(
+            f"--train-dev {args.train_dev} does not exist. Create the splits first (README step 2) "
+            "or pass --synthetic for a smoke run."
+        )
+    if args.evaluate_holdout and not args.synthetic and not Path(args.holdout).exists():
+        parser.error(f"--evaluate-holdout was given but --holdout {args.holdout} does not exist.")
+    if args.output_dir is None:
+        args.output_dir = "outputs/synthetic" if args.synthetic else "outputs"
+
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     encoder = load_sentence_transformer("all-MiniLM-L6-v2")
     emb_cache: Dict[str, np.ndarray] = {}
 
-    if not args.synthetic and Path(args.train_dev).exists():
+    if not args.synthetic:
         train_pairs_all, repo_trees, snap_map, categories = load_pairs_from_parquet(
             args.train_dev, snapshots_dir=args.snapshots_dir
         )
         source_desc = args.train_dev
     else:
-        logger.warning("Using synthetic fallback tasks (--synthetic or %s missing).", args.train_dev)
+        logger.warning("Using synthetic benchmark tasks (--synthetic); writing to %s.", out_dir)
         tasks_syn, repo_trees = generate_synthetic_benchmark_tasks()
         raw_syn = build_concurrent_pairs(tasks_syn, max_pairs_per_repo=20)
         train_pairs_all = [

@@ -353,11 +353,21 @@ def load_cached_encoder() -> Any:
 
 
 @st.cache_resource(show_spinner=False)
+def _load_demo_bundle_cached(bundle_path: str) -> Dict[str, Any]:
+    return joblib.load(Path(bundle_path))
+
+
 def load_demo_bundle(bundle_path: str) -> Optional[Dict[str, Any]]:
-    p = Path(bundle_path)
-    if not p.exists():
+    # Check outside the cache so a "not found" result is never cached and a bundle
+    # exported while the app is running is picked up on the next rerun.
+    if not Path(bundle_path).exists():
         return None
-    return joblib.load(p)
+    return _load_demo_bundle_cached(bundle_path)
+
+
+def _missing_holdout_inputs() -> List[Path]:
+    """Locally generated (gitignored) files that Tab 2 needs and a fresh clone lacks."""
+    return [p for p in (DATA_HOLDOUT_PATH, OOF_PREDICTIONS_PATH) if not p.exists()]
 
 
 @st.cache_data(show_spinner=False)
@@ -590,6 +600,14 @@ def load_holdout_pairs() -> Tuple[pd.DataFrame, Dict[str, str], List[str]]:
     curated_ids: Dict[str, str] = {}
     used_ids: set[str] = set()
 
+    def _pin(pool: pd.DataFrame, label: str) -> None:
+        # Skip a curated slot instead of raising IndexError when no pair qualifies.
+        if pool.empty:
+            return
+        pid = str(pool.iloc[0]["pair_id"])
+        curated_ids[pid] = label
+        used_ids.add(pid)
+
     # Curated 1: Cross-Agent Conflict Caught
     c1_pool = merged[
         (merged["label"] == 1)
@@ -604,9 +622,7 @@ def load_holdout_pairs() -> Tuple[pd.DataFrame, Dict[str, str], List[str]]:
             & (merged["agent_a"] != merged["agent_b"])
             & (merged["prob_cal"] >= 0.15)
         ].sort_values(["prob_cal", "prob_raw"], ascending=[False, False])
-    c1_id = str(c1_pool.iloc[0]["pair_id"])
-    curated_ids[c1_id] = "Curated 1: Cross-Agent Conflict Caught"
-    used_ids.add(c1_id)
+    _pin(c1_pool, "Curated 1: Cross-Agent Conflict Caught")
 
     # Curated 2: Manifest Collision Caught
     manifest_flag = merged["has_manifest_conflict"].fillna(False) | (
@@ -621,9 +637,7 @@ def load_holdout_pairs() -> Tuple[pd.DataFrame, Dict[str, str], List[str]]:
         ["caught_15", "readable_ok", "prob_cal", "prob_raw"],
         ascending=[False, False, False, False],
     )
-    c2_id = str(c2_pool.iloc[0]["pair_id"])
-    curated_ids[c2_id] = "Curated 2: Manifest Collision Caught"
-    used_ids.add(c2_id)
+    _pin(c2_pool, "Curated 2: Manifest Collision Caught")
 
     # Curated 3: Clean Pair Dispatched
     c3_pool = merged[
@@ -638,9 +652,7 @@ def load_holdout_pairs() -> Tuple[pd.DataFrame, Dict[str, str], List[str]]:
             & (merged["prob_cal"] < 0.15)
             & (~merged["pair_id"].isin(used_ids))
         ].sort_values(["prob_cal", "prob_raw"], ascending=[True, True])
-    c3_id = str(c3_pool.iloc[0]["pair_id"])
-    curated_ids[c3_id] = "Curated 3: Clean Pair Dispatched"
-    used_ids.add(c3_id)
+    _pin(c3_pool, "Curated 3: Clean Pair Dispatched")
 
     rest_ids = (
         merged[~merged["pair_id"].isin(used_ids)]
@@ -648,7 +660,7 @@ def load_holdout_pairs() -> Tuple[pd.DataFrame, Dict[str, str], List[str]]:
         .astype(str)
         .tolist()
     )
-    ordered_pair_ids = [c1_id, c2_id, c3_id] + rest_ids
+    ordered_pair_ids = list(curated_ids) + rest_ids
     return merged, curated_ids, ordered_pair_ids
 
 
@@ -841,7 +853,7 @@ def _render_sandbox_tab() -> None:
         )
         return
 
-    repos = load_sandbox_repos()
+    repos = load_sandbox_repos() if DATA_HOLDOUT_PATH.exists() else []
     if not repos:
         st.error("No valid medium-sized unseen holdout repository snapshots found under data/interim/repo_snapshots/.")
         return
@@ -1425,10 +1437,35 @@ def _render_simpy_scheduler_tab(artifacts: Dict[str, Any]) -> None:
     plt.close(fig)
 
 
+def _render_holdout_unavailable(missing: List[Path]) -> None:
+    if missing:
+        names = ", ".join(f"`{p.relative_to(REPO_ROOT).as_posix()}`" for p in missing)
+        st.warning(
+            f"The holdout inspector needs files that are generated locally and not committed: {names}. "
+            "Create them with steps 2 and 3 of *Reproducing the Results* in the README."
+        )
+        st.code(
+            ".venv/bin/python scripts/create_splits.py --input data/processed/labeled_pairs.parquet "
+            "--output-dir data/splits --holdout-frac 0.20 --seed 42\n"
+            "HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 .venv/bin/python scripts/run_pipeline.py "
+            "--train-dev data/splits/train_dev.parquet --holdout data/splits/holdout_test.parquet "
+            "--snapshots-dir data/interim/repo_snapshots --output-dir outputs --evaluate-holdout --seed 42",
+            language="bash",
+        )
+    else:
+        st.warning(
+            "No pair in data/splits/holdout_test.parquet has a holdout_test prediction in "
+            "outputs/oof_predictions.parquet. Re-run scripts/run_pipeline.py with --evaluate-holdout."
+        )
+
+
 def main() -> None:
     st.markdown(INJECT_CSS, unsafe_allow_html=True)
     artifacts = load_summary_artifacts()
-    merged_df, curated_ids, ordered_pair_ids = load_holdout_pairs()
+    # Tab 2 inputs are gitignored, so a fresh clone lacks them; check before the cached
+    # loader so the header and Tabs 1 and 3 still render and nothing "missing" is cached.
+    missing_holdout = _missing_holdout_inputs()
+    holdout = None if missing_holdout else load_holdout_pairs()
 
     _render_header_strip(artifacts)
 
@@ -1440,7 +1477,11 @@ def main() -> None:
     with tab1:
         _render_sandbox_tab()
     with tab2:
-        _render_pair_inspector_tab(merged_df, curated_ids, ordered_pair_ids, artifacts)
+        if holdout is None or holdout[0].empty:
+            _render_holdout_unavailable(missing_holdout)
+        else:
+            merged_df, curated_ids, ordered_pair_ids = holdout
+            _render_pair_inspector_tab(merged_df, curated_ids, ordered_pair_ids, artifacts)
     with tab3:
         _render_simpy_scheduler_tab(artifacts)
 

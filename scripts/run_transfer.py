@@ -586,14 +586,23 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=str,
-        default="outputs",
-        help="Directory to save transfer JSON files (default: outputs)",
+        default=None,
+        help="Directory to save transfer JSON files (default: outputs; outputs/synthetic with --synthetic)",
     )
     parser.add_argument("--n-splits", type=int, default=5, help="OOF CV splits inside Same-Agent train")
     parser.add_argument("--n-bootstrap", type=int, default=1000, help="Cluster-bootstrap resamples")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--synthetic", action="store_true", help="Run smoke evaluation on synthetic multi-agent pairs")
     args = parser.parse_args()
+
+    if not args.synthetic and not Path(args.train_pairs).exists():
+        parser.error(
+            f"--train-pairs {args.train_pairs} does not exist. Create the splits first (README step 2) "
+            "or pass --synthetic for a smoke run."
+        )
+    if args.output_dir is None:
+        # Synthetic smoke runs must not overwrite the committed outputs/transfer_*.json.
+        args.output_dir = "outputs/synthetic" if args.synthetic else "outputs"
 
     if args.synthetic:
         pairs, trees, snap_map, cb_pairs = generate_synthetic_transfer_data(seed=args.seed)

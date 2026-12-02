@@ -149,17 +149,31 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="CollisionGuard Stage 1 & Stage 2 Ablation Suite")
     parser.add_argument("--input", type=str, default="data/splits/train_dev.parquet", help="Input Parquet split")
     parser.add_argument("--snapshots-dir", type=str, default="data/interim/repo_snapshots", help="Pre-t0 repo snapshots dir")
-    parser.add_argument("--output-dir", type=str, default="outputs", help="Output directory for ablations.json")
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Output directory for ablations.json (default: outputs; outputs/synthetic with --synthetic)",
+    )
     parser.add_argument("--n-splits", type=int, default=5, help="RepositoryGroupKFold splits")
     parser.add_argument("--seed", type=int, default=42, help="Random seed")
     parser.add_argument("--synthetic", action="store_true", help="Force synthetic fallback benchmark")
     args = parser.parse_args()
 
+    # Never fall back to synthetic data silently: that overwrote the committed outputs/ablations.json.
+    if not args.synthetic and not Path(args.input).exists():
+        parser.error(
+            f"--input {args.input} does not exist. Create the splits first (README step 2) "
+            "or pass --synthetic for a smoke run."
+        )
+    if args.output_dir is None:
+        args.output_dir = "outputs/synthetic" if args.synthetic else "outputs"
+
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     encoder = load_sentence_transformer("all-MiniLM-L6-v2")
 
-    if not args.synthetic and Path(args.input).exists():
+    if not args.synthetic:
         pairs, repo_trees, snap_map, _ = load_pairs_from_parquet(args.input, snapshots_dir=args.snapshots_dir)
         source_name = args.input
     else:

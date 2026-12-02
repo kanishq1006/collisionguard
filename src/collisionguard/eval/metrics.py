@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 import logging
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import numpy as np
 from sklearn.metrics import (
@@ -10,7 +12,12 @@ from sklearn.metrics import (
 )
 
 from collisionguard.conflict.calibration import compute_expected_calibration_error
-from collisionguard.sim.scheduler import SimulationMetrics
+
+if TYPE_CHECKING:
+    # Annotation-only import: importing it at runtime closes the cycle
+    # sim.scheduler -> data -> data.merge_replay -> eval -> eval.metrics -> sim.scheduler,
+    # which made a bare `import collisionguard.sim` raise ImportError.
+    from collisionguard.sim.scheduler import SimulationMetrics
 
 logger = logging.getLogger(__name__)
 
@@ -233,8 +240,9 @@ def paired_cluster_bootstrap_test(
     clusters = _group_cluster_indices(repo_urls)
     n_clusters = len(clusters)
     if n_clusters < 2:
+        # Same numeric-only schema as the other return paths: callers round every value,
+        # and a string "metric" entry here crashed run_pipeline.py on single-repo eval sets.
         return {
-            "metric": metric_key,
             "delta": delta_obs,
             "ci_low": delta_obs,
             "ci_high": delta_obs,

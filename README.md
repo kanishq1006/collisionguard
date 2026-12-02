@@ -83,8 +83,12 @@ Prerequisites: `Python 3.10+` and `Git 2.38+` (with `git merge-tree --write-tree
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install --upgrade pip && .venv/bin/pip install -e ".[dev]" streamlit
+# One-time download of the all-MiniLM-L6-v2 encoder (~90 MB) so the offline runs below can load it
+.venv/bin/python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('all-MiniLM-L6-v2')"
 HF_HUB_OFFLINE=1 .venv/bin/pytest -v
 ```
+
+Without the cached encoder, `HF_HUB_OFFLINE=1` makes the retrieval tests fail with `OSError`. On Windows, use `.venv\Scripts\` in place of `.venv/bin/`, and in PowerShell set variables with `$env:HF_HUB_OFFLINE = "1"` before the command.
 
 ---
 
@@ -103,7 +107,7 @@ HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 COLLISIONGUARD_EMB_CACHE_DIR=data/interi
 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 COLLISIONGUARD_EMB_CACHE_DIR=data/interim/emb_cache .venv/bin/streamlit run app.py
 ```
 
-Tabs 2 and 3 work without running `scripts/export_demo_models.py` when `data/splits/holdout_test.parquet` and `outputs/` are present.
+Tab 3 runs from the committed `outputs/` alone. Tab 2 also needs `data/splits/holdout_test.parquet` and `outputs/oof_predictions.parquet`, which steps 2 and 3 of *Reproducing the Results* write locally (both are gitignored). Tab 1 needs the bundle from `scripts/export_demo_models.py`. A tab whose inputs are missing shows how to create them, and the other tabs still load.
 
 ---
 
@@ -111,7 +115,7 @@ Tabs 2 and 3 work without running `scripts/export_demo_models.py` when `data/spl
 
 ### Fast Verification (From Committed Outputs)
 
-Re-render all 4 publication figures and recompile the ACM SIGKDD report PDF:
+Re-render the publication figures and recompile the ACM SIGKDD report PDF. Three of the four figures render from committed outputs; the calibration figure also needs `outputs/oof_predictions.parquet` from step 3 below:
 
 ```bash
 .venv/bin/python scripts/plot_results.py --outputs-dir outputs --figures-dir reports/figures
