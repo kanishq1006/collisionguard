@@ -27,11 +27,12 @@ CollisionGuard predicts whether two concurrent coding-agent tasks will produce a
 - **Stage 3 (Queue Gating):** Runs a repository-isolated SimPy discrete-event scheduler that serializes incoming tasks exceeding risk threshold `tau`, evaluated against a matched 5-seed Random Holding Baseline.
 
 ```mermaid
+%%{init: {'wrappingWidth': 650, 'flowchart': {'htmlLabels': false, 'wrappingWidth': 650, 'nodeSpacing': 40, 'rankSpacing': 35}}}%%
 flowchart TD
     A["Pre-t0 Inputs (T_issue <= T_open)<br/>Issue Text (Tasks A & B) + Pre-t0 File Tree & Commit History"]
     B["Stage 1: Pre-t0 Localization<br/>BM25 + all-MiniLM-L6-v2 (RRF), 30d/90d Churn, FP-Growth Co-Change, LambdaMART"]
     C["Stage 2: Risk Modeling & Calibration<br/>9 Pairwise Overlap & Context Features -> Monotonic LightGBM + Nested OOF Isotonic Calibration"]
-    D{"Stage 3: SimPy Repo-Isolated Gate<br/>Calibrated Risk P_cal >= tau (0.15)?"}
+    D{"Stage 3: SimPy<br/>Repo-Isolated Gate<br/>Calibrated Risk<br/>P_cal >= tau (0.15)?"}
     E["HOLD Task B<br/>Serialize until active conflicting task finishes"]
     F["DISPATCH in Parallel<br/>Execute concurrently with zero delay"]
 
